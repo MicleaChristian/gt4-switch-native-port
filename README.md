@@ -35,6 +35,49 @@ game's draw requests go to the Switch GPU directly instead of passing through an
 
 Long term, recompiled game code is to be replaced by decompiled, readable source where that is practical.
 
+### Conversion tracker
+
+How much of the emulated VU1 and GS work has a native replacement. An item counts only when a build that contains
+it has run on a console; "released" means it is in a published release.
+
+![VU1 programs](https://img.shields.io/badge/VU1%20programs%20native-0%20%2F%20102-d73a49?style=for-the-badge)
+![GS workloads](https://img.shields.io/badge/GS%20workloads%20native-1%20%2F%209-d29922?style=for-the-badge)
+
+```
+VU1 programs   [........................................]    0 / 102    0%
+GS workloads   [####....................................]    1 / 9     11%
+```
+
+**VU1.** The game's VU1 microcode is one 16 KiB image. The PC build found 102 entry points in it, and each one is a
+vertex program (transform, lighting, clipping and so on) that today runs as translated PS2 vector code on its own
+CPU core. A program is converted when the objects it draws are drawn by native code and it is no longer run. Which
+program draws what is not mapped yet; that mapping is the first job of stage 2.
+
+| VU1 | Count |
+|---|---|
+| Entry points known | 102 |
+| Role mapped (what it draws) | 0 |
+| Replaced by native code | 0 |
+
+**GS.** The GS has no programs to count, so it is tracked by workload: each kind of picture the game asks the GS to
+produce. A workload is converted when it reaches the Switch GPU without passing through the GS model (its registers,
+its video memory and the write-backs between the two). The list is this project's own split and may grow as the
+game's draw code is mapped.
+
+| # | GS workload | Native | Released |
+|---|---|---|---|
+| 1 | Video pictures (intro and menu backgrounds) | Yes, development builds | No |
+| 2 | Menu and 2D interface | No | No |
+| 3 | Race HUD | No | No |
+| 4 | Car models | No | No |
+| 5 | Track and scenery | No | No |
+| 6 | Sky and backdrop | No | No |
+| 7 | Shadows and reflections | No | No |
+| 8 | Effects (lens flare, smoke, sparks, lights) | No | No |
+| 9 | Screen effects that read the picture back (fades, blur, mirror) | No | No |
+
+Counts are updated by hand with each release.
+
 Release 0.2.0 is the last version built on the emulated VU1 and GS path. The earlier fork that held it is
 [gt4-NX-staticrecomp](https://github.com/MicleaChristian/gt4-NX-staticrecomp).
 

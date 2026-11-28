@@ -160,8 +160,8 @@ bool Backend::gif_transfer(int path, const std::uint8_t *bytes, std::size_t byte
   if (path < 1 || path > 3 || !bytes || !impl_->cpu) return false;
   impl_->stats.gif_bytes += byte_count;
   // Transfers inside the packet reach the GPU drawer through the local memory access hook.
-  std::vector<std::uint8_t> copy(bytes, bytes + byte_count);
-  return impl_->cpu->GifTransfer(static_cast<std::uint32_t>(path), copy);
+  // NX-2026-11-28-DR: no copy (see CpuRenderer::GifTransfer, pointer form).
+  return impl_->cpu->GifTransfer(static_cast<std::uint32_t>(path), bytes, byte_count);
 }
 
 bool Backend::gif_busy(int path) const {

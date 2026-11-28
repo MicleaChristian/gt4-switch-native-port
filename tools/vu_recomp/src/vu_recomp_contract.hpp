@@ -37,6 +37,9 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>  // NX-2026-11-27-DD: mac_of_result
+#endif
 
 namespace gt4::vugen {
 
@@ -131,6 +134,23 @@ inline std::uint32_t mac_of_result(const ps2::Reg128 &value, unsigned dest) {
     const std::uint32_t zero = mask_of(_mm_cmpeq_epi32(_mm_and_si128(lanes, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128()));
     const std::uint32_t sign = mask_of(lanes);
     const std::uint32_t over = mask_of(_mm_cmpeq_epi32(_mm_and_si128(lanes, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7FFFFFFF)));
+    return (zero | (sign << 4) | (over << 12)) & (dest * 0x1011u);
+}
+#elif defined(__aarch64__)
+// NX-2026-11-27-DD: NEON form for the Switch. Run CZ, car select: the scalar loop was in five of
+// the fourteen hottest places of the VU thread. Lane i owns bit 3 - i, so each lane's all-ones
+// comparison result is masked with its weight (8, 4, 2, 1) and the four are added; the same three
+// tests as mac_of_result_scalar and the same final mask as the SSE2 form.
+inline std::uint32_t mac_of_result(const ps2::Reg128 &value, unsigned dest) {
+    static const std::uint32_t kWeight[4] = {8u, 4u, 2u, 1u};
+    std::uint32_t lanes[4];
+    std::memcpy(lanes, &value, 16);
+    const uint32x4_t x = vld1q_u32(lanes);
+    const uint32x4_t weight = vld1q_u32(kWeight);
+    const std::uint32_t zero = vaddvq_u32(vandq_u32(vceqzq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u))), weight));
+    const std::uint32_t sign = vaddvq_u32(vandq_u32(vcltzq_s32(vreinterpretq_s32_u32(x)), weight));
+    const std::uint32_t over =
+        vaddvq_u32(vandq_u32(vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7FFFFFFFu)), weight));
     return (zero | (sign << 4) | (over << 12)) & (dest * 0x1011u);
 }
 #else

@@ -83,6 +83,30 @@ bool CpuRenderer::GifTransfer(uint32_t path, const std::vector<uint8_t>& bytes) 
     return true;
 }
 
+// NX-2026-11-28-DR: every packet was copied twice on its way here, each time into a new vector
+// (Backend::gif_transfer, then the Qword vector above, which is also zero-filled first). GT4
+// sends about 2.5 MiB of texture data per frame through this path in a race. A Qword is two
+// little-endian 64-bit words, the packet's own layout, so aligned bytes are passed as they are.
+bool CpuRenderer::GifTransfer(uint32_t path, const uint8_t* bytes, size_t byteCount) {
+    if (path == 0 || path > 3) {
+        rejectedGifPaths++;
+        return false;
+    }
+    if (byteCount % 16 != 0) {
+        return false;
+    }
+    static_assert(sizeof(Qword) == 16, "Qword layout");
+    if (reinterpret_cast<std::uintptr_t>(bytes) % alignof(Qword) == 0) {
+        frontEnd_.GifTransfer(path, reinterpret_cast<const Qword*>(bytes), byteCount / 16);
+        return true;
+    }
+    static std::vector<Qword> scratch;
+    scratch.resize(byteCount / 16);
+    std::memcpy(static_cast<void*>(scratch.data()), bytes, byteCount);
+    frontEnd_.GifTransfer(path, scratch.data(), scratch.size());
+    return true;
+}
+
 bool CpuRenderer::WritePrivileged(uint32_t address, uint64_t value) {
     switch (address) {
         case priv::kPmode:

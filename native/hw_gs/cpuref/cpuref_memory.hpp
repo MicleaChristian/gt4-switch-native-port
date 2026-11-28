@@ -59,7 +59,9 @@ public:
 private:
     void NotifyAccess(uint32_t block, uint32_t widthUnits, uint32_t rows, bool write, uint32_t psm);
     // NX-2026-11-27-BE: a write of the pixel rectangle (x, y, w, h) of a buffer.
-    void NotifyWrite(uint32_t block, uint32_t widthUnits, uint32_t psm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    // NX-2026-11-27-DF: hAhead = rows of the transfer from this write on (0 = unknown, use h).
+    void NotifyWrite(uint32_t block, uint32_t widthUnits, uint32_t psm, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                     uint32_t hAhead = 0);
 
     memory::LocalMemory local_;
     AccessHook accessHook_;

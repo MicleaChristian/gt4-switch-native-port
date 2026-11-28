@@ -17,6 +17,13 @@ AppSettings g_present_settings{};
 std::vector<std::string> g_lines;
 } // namespace
 
+extern "C" {
+extern int gt4_nx_single_window; // NX-2026-11-27-CL: native/platform/nx/deko3d_present.cpp
+}
+namespace {
+bool g_console_open = false; // NX-2026-11-27-CL
+}
+
 void present_init(AppSettings &settings) {
   g_present_settings = settings;
   gt4::platform::nx::PresentConfig cfg;
@@ -25,7 +32,11 @@ void present_init(AppSettings &settings) {
   gt4::platform::nx::deko3d_present_create(cfg);
 #if defined(__SWITCH__)
   // Console UI for the hello / boot-status NRO. When CoreGS+deko3d is wired, this becomes a swapchain present.
-  consoleInit(nullptr);
+  // NX-2026-11-27-CL: not before an `autostart` run (see gt4_nx_single_window).
+  if (!gt4_nx_single_window) {
+    consoleInit(nullptr);
+    g_console_open = true;
+  }
 #endif
   g_lines.clear();
   g_lines.push_back("GT4Recomp Switch");
@@ -37,7 +48,10 @@ void present_shutdown() {
 #if defined(__SWITCH__)
   // Drop text console before a soft/game framebuffer takes the default window.
   // Do not wipe PresentConfig / g_alive here — soft_present_begin() reuses them.
-  consoleExit(nullptr);
+  if (g_console_open) { // NX-2026-11-27-CL: only a console that was opened
+    consoleExit(nullptr);
+    g_console_open = false;
+  }
 #endif
   gt4::platform::nx::soft_present_end();
 }

@@ -1,3 +1,37 @@
+diff --git a/runtime/include/ps2/fpu.hpp b/runtime/include/ps2/fpu.hpp
+index faf3ebe..a4cd9c8 100644
+--- a/runtime/include/ps2/fpu.hpp
++++ b/runtime/include/ps2/fpu.hpp
+@@ -95,6 +95,29 @@ inline Result div(std::uint32_t a, std::uint32_t b) {
+     const std::uint32_t sign = (a ^ b) & kSign;
+     if (!(b & kAbs)) return {sign | kAbs, true};
+     if (!(a & kAbs)) return {sign, false};
++    // NX-2026-11-28-DZ: the common case in single precision. The line below divides in double
++    // precision and cuts the quotient to 24 bits, which is the single-precision quotient rounded
++    // toward zero (two 24-bit operands cannot give a quotient within 2^-53 of a 24-bit value from
++    // below, so the double rounding changes nothing). Here: divide with the default rounding,
++    // then take one unit back when the quotient came out too large in magnitude; the remainder
++    // a - q * b from a fused multiply-add has the exact sign. Left to the line below: an operand
++    // with exponent 255 (a number on the PS2, infinity or NaN here), a quotient at either end of
++    // the exponent range, and a dividend so small that the remainder could be denormal.
++    // Run DY, race: ps2::vu::div was 5.8% of the VU thread, which had no idle time left.
++    {
++        const std::uint32_t ea = exponent(a), eb = exponent(b);
++        if (ea >= 50u && ea != 255u && eb != 255u) {
++            const float fa = std::bit_cast<float>(a), fb = std::bit_cast<float>(b);
++            const float q = fa / fb;
++            std::uint32_t qb = std::bit_cast<std::uint32_t>(q);
++            const std::uint32_t eq = exponent(qb);
++            if (eq >= 2u && eq <= 254u) {
++                const std::uint32_t rb = std::bit_cast<std::uint32_t>(std::fma(-q, fb, fa));
++                if ((rb & kAbs) != 0u && ((rb ^ a) & kSign) != 0u) --qb;
++                return {qb, false};
++            }
++        }
++    }
+     return {from_double(to_double(a) / to_double(b)), false};
+ }
+ 
 diff --git a/runtime/include/ps2/memory.hpp b/runtime/include/ps2/memory.hpp
 index 56f61d0..1ce8933 100644
 --- a/runtime/include/ps2/memory.hpp
@@ -239,10 +273,22 @@ index b680549..1a45a00 100644
  #define PS2_UNARY(name, field, count, expr) \
      inline void name(Reg128 &d, const Reg128 &t) { \
 diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
-index c6fabf1..7d85cb9 100644
+index c6fabf1..841eda2 100644
 --- a/runtime/include/ps2/vu_ops.hpp
 +++ b/runtime/include/ps2/vu_ops.hpp
-@@ -134,9 +134,25 @@ PS2_VU_INLINE void vstore(Reg128 &r, v4u v) { std::memcpy(&r, &v, 16); }
+@@ -12,6 +12,11 @@
+ 
+ #define PS2_VU_INLINE inline __attribute__((always_inline))
+ 
++// NX-2026-11-27-CZ: NEON forms of vfix, vftoi and vitof for GCC on AArch64 (the Switch build).
++#if defined(__aarch64__) && !defined(__clang__)
++#include <arm_neon.h>
++#endif
++
+ namespace ps2::vu {
+ 
+ void kick(int unit, std::uint32_t address);
+@@ -134,9 +139,38 @@ PS2_VU_INLINE void vstore(Reg128 &r, v4u v) { std::memcpy(&r, &v, 16); }
  PS2_VU_INLINE v4u vsplat(std::uint32_t x) { return v4u{x, x, x, x}; }
  PS2_VU_INLINE v4u vsel(v4u old, v4u now, v4u mask) { return (now & mask) | (old & ~mask); }
  PS2_VU_INLINE v4u vfix(v4u x) {
@@ -250,6 +296,19 @@ index c6fabf1..7d85cb9 100644
      const v4i clamped = __builtin_elementwise_min((v4i)(x & 0x7FFFFFFFu), (v4i){0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF});
      const v4i normal = (v4f)clamped >= (v4f)(v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
      return (x & 0x80000000u) | (v4u)(clamped & normal);
++#elif defined(__aarch64__)
++    // NX-2026-11-27-CZ: the same four lanes in NEON. Every vector operation of a translated VU
++    // program ends in this function (vmaddn runs it twice); the lane loop below, with its
++    // branches and its trip through memory, was the Switch's path. Run CY, car select: the VU
++    // thread spent 65 ms a frame in the translated VU1 programs.
++    // Magnitude clamped to the largest finite value (an all-ones exponent, infinity or NaN,
++    // becomes 0x7F7FFFFF); a magnitude below the smallest normal number (exponent 0) becomes 0;
++    // the sign is kept. Magnitudes are compared as unsigned integers, which orders non-negative
++    // floats as their values do. Same result as the lane loop for every input.
++    const uint32x4_t ux = (uint32x4_t)x;
++    const uint32x4_t clamped = vminq_u32(vandq_u32(ux, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7F7FFFFFu));
++    const uint32x4_t normal = vcgeq_u32(clamped, vdupq_n_u32(0x00800000u));
++    return (v4u)vorrq_u32(vandq_u32(ux, vdupq_n_u32(0x80000000u)), vandq_u32(clamped, normal));
 +#else
 +    // GCC / devkitA64: no __builtin_elementwise_min — flush each lane with the scalar helpers.
 +    alignas(16) std::uint32_t lanes[4];
@@ -268,7 +327,7 @@ index c6fabf1..7d85cb9 100644
  }
  PS2_VU_INLINE v4f vin(v4u x) { return (v4f)vfix(x); }
  PS2_VU_INLINE v4u vout(v4f f) { return vfix((v4u)f); }
-@@ -169,14 +185,30 @@ PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
+@@ -169,14 +203,35 @@ PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
  }
  PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
  PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
@@ -279,6 +338,11 @@ index c6fabf1..7d85cb9 100644
      const v4i out = big | small;
      const v4i t = __builtin_convertvector((v4f)((v4i)f & ~out), v4i);
      return (v4u)((t & ~out) | (big & 0x7FFFFFFF) | (small & (v4i)vsplat(0x80000000u)));
++#elif defined(__aarch64__)
++    // NX-2026-11-27-CZ: FCVTZS truncates toward zero and saturates, which is the lane loop below
++    // (2^31 and above gives 0x7FFFFFFF, below -2^31 gives 0x80000000). The input went through
++    // vfix, so it is finite; the product may overflow to infinity, which saturates the same way.
++    return (v4u)vcvtq_s32_f32(vmulq_n_f32((float32x4_t)vfix(x), static_cast<float>(1u << fraction)));
 +#else
 +    alignas(16) std::uint32_t in[4], out[4];
 +    std::memcpy(in, &x, 16);
@@ -299,10 +363,13 @@ index c6fabf1..7d85cb9 100644
      const v4i v = (v4i)x;
      v4f f = __builtin_convertvector(v, v4f);
      if (__builtin_reduce_or((v4i)(x + 0x01000000u > 0x02000000u))) {
-@@ -186,6 +218,18 @@ PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
+@@ -186,6 +241,21 @@ PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
          f = (v4f)((v4i)f + over);
      }
      return (v4u)(f * (1.0f / static_cast<float>(1u << fraction)));
++#elif defined(__aarch64__)
++    // NX-2026-11-27-CZ: as the lane loop below: convert (round to nearest), scale, vfix.
++    return vfix((v4u)vmulq_n_f32(vcvtq_f32_s32((int32x4_t)x), 1.0f / static_cast<float>(1u << fraction)));
 +#else
 +    alignas(16) std::uint32_t in[4], out[4];
 +    std::memcpy(in, &x, 16);
@@ -519,10 +586,43 @@ index 4491f35..b9f7972 100644
  
  bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe) {
 diff --git a/runtime/src/dmac.cpp b/runtime/src/dmac.cpp
-index 50c5f37..c329b54 100644
+index 50c5f37..561e200 100644
 --- a/runtime/src/dmac.cpp
 +++ b/runtime/src/dmac.cpp
-@@ -305,6 +305,66 @@ bool ipu_push(const std::uint8_t *qword) {
+@@ -39,6 +39,10 @@ const std::uint8_t *source(std::uint32_t address) {
+     return g_ram + (address & (kRamSize - 16));
+ }
+ 
++#if defined(__SWITCH__)
++extern "C" int gt4_movie_gif_tile(std::uint32_t address, std::uint32_t qwc, unsigned *serial); // NX-2026-11-27-CT / CV / CX
++#endif
++
+ std::uint8_t *target(std::uint32_t address) {
+     if (address & 0x80000000u) return g_spr + (address & (kScratchpadSize - 1));
+     return g_ram + (address & (kRamSize - 16));
+@@ -57,7 +61,20 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
+     }
+     switch (ch) {
+     case 0: vif::transfer(0, data, qwc); break;
+-    case 1: vif::transfer(1, data, qwc); break;
++    case 1:
++#if defined(__SWITCH__)
++    {
++        // NX-2026-11-27-CV: pieces of a movie picture go without their pixels (vif.cpp
++        // transfer_movie, switch/source/coregs_nx.cpp). Run CU: the game sends them through VIF1
++        // as the data of a DIRECT command, about 25 pieces of data a frame reach channel 2 and
++        // none of them comes from the picture buffer.
++        // NX-2026-11-27-CX: the piece is named by its address and the serial of its buffer.
++        unsigned serial = 0;
++        if (gt4_movie_gif_tile(address, qwc, &serial) && vif::transfer_movie(data, qwc, address & 0x1FFFFFFFu, serial)) break;
++    }
++#endif
++        vif::transfer(1, data, qwc);
++        break;
+     case 2: gif::transfer(3, data, qwc); break;
+     case 9:
+         for (std::uint32_t i = 0; i < qwc; ++i)
+@@ -305,6 +322,66 @@ bool ipu_push(const std::uint8_t *qword) {
      return true;
  }
  
@@ -908,10 +1008,10 @@ index a8a6b4d..0b5776f 100644
          std::fprintf(stderr, "[sys] %s(0x%02X) %08X %08X %08X %08X from 0x%08X thread %d\n",
                       syscall_name(n), n, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), pc, g_current);
 diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
-index 7d3e198..027b14c 100644
+index 7d3e198..dc834b1 100644
 --- a/runtime/src/memory.cpp
 +++ b/runtime/src/memory.cpp
-@@ -95,24 +95,73 @@ std::uint32_t physical(std::uint32_t a) {
+@@ -95,24 +95,141 @@ std::uint32_t physical(std::uint32_t a) {
      return a;
  }
  
@@ -966,12 +1066,59 @@ index 7d3e198..027b14c 100644
 +};
 +}  // namespace
 +
-+std::uint8_t slow_ld8(std::uint32_t a) { SlowScope scope(a, false); return read_slow<std::uint8_t>(a); }
-+std::uint16_t slow_ld16(std::uint32_t a) { SlowScope scope(a, false); return read_slow<std::uint16_t>(a); }
-+std::uint32_t slow_ld32(std::uint32_t a) { SlowScope scope(a, false); return read_slow<std::uint32_t>(a); }
-+std::uint64_t slow_ld64(std::uint32_t a) { SlowScope scope(a, false); return read_slow<std::uint64_t>(a); }
++// NX-2026-11-27-CI: main RAM reached through one of its other addresses (0x2xxxxxxx / 0x3xxxxxxx,
++// 0x8xxxxxxx, 0xAxxxxxxx: the same memory, see physical()). The inline fast path only knows the
++// plain address, so these came here and paid for the device lookup and the timing scope: run CH,
++// about 19,000 a frame while a movie plays (1.2 million a second, the game refills its movie
++// stream through such addresses), bunched into a few frames of 50 to 60 ms. They are plain
++// memory, with no side effect, so they are served first. They are no longer counted in the
++// "other" column of the [ee-io] line; gt4_ee_mirror_calls counts them.
++extern "C" {
++unsigned long long gt4_ee_mirror_calls = 0;
++}
++
++namespace {
++inline std::uint8_t *mirror_ram(std::uint32_t a, std::uint32_t bytes) {
++    const std::uint32_t p = physical(a);
++    if (p > kRamSize - bytes) return nullptr;
++    ++gt4_ee_mirror_calls;
++    return g_ram + p;
++}
++
++template <typename T>
++inline T mirror_load(const std::uint8_t *p) {
++    T v;
++    std::memcpy(&v, p, sizeof v);
++    return v;
++}
++}  // namespace
++
++std::uint8_t slow_ld8(std::uint32_t a) {
++    if (const std::uint8_t *m = mirror_ram(a, 1)) return *m;
++    SlowScope scope(a, false);
++    return read_slow<std::uint8_t>(a);
++}
++std::uint16_t slow_ld16(std::uint32_t a) {
++    if (const std::uint8_t *m = mirror_ram(a, 2)) return mirror_load<std::uint16_t>(m);
++    SlowScope scope(a, false);
++    return read_slow<std::uint16_t>(a);
++}
++std::uint32_t slow_ld32(std::uint32_t a) {
++    if (const std::uint8_t *m = mirror_ram(a, 4)) return mirror_load<std::uint32_t>(m);
++    SlowScope scope(a, false);
++    return read_slow<std::uint32_t>(a);
++}
++std::uint64_t slow_ld64(std::uint32_t a) {
++    if (const std::uint8_t *m = mirror_ram(a, 8)) return mirror_load<std::uint64_t>(m);
++    SlowScope scope(a, false);
++    return read_slow<std::uint64_t>(a);
++}
  
  void slow_ld128(std::uint32_t a, Reg128 &out) {
++    if (const std::uint8_t *m = mirror_ram(a, 16)) {  // NX-2026-11-27-CI
++        std::memcpy(&out, m, 16);
++        return;
++    }
 +    SlowScope scope(a, false);
      const Target t = resolve(a);
      if (t.host) std::memcpy(&out, t.host, 16);
@@ -983,18 +1130,39 @@ index 7d3e198..027b14c 100644
 -void slow_st16(std::uint32_t a, std::uint16_t v) { write_slow(a, v); }
 -void slow_st32(std::uint32_t a, std::uint32_t v) { write_slow(a, v); }
 -void slow_st64(std::uint32_t a, std::uint64_t v) { write_slow(a, v); }
-+void slow_st8(std::uint32_t a, std::uint8_t v) { SlowScope scope(a, true); write_slow(a, v); }
-+void slow_st16(std::uint32_t a, std::uint16_t v) { SlowScope scope(a, true); write_slow(a, v); }
-+void slow_st32(std::uint32_t a, std::uint32_t v) { SlowScope scope(a, true); write_slow(a, v); }
-+void slow_st64(std::uint32_t a, std::uint64_t v) { SlowScope scope(a, true); write_slow(a, v); }
++// NX-2026-11-27-CI: the same for stores (a store to main RAM is a plain copy in write_slow too).
++void slow_st8(std::uint32_t a, std::uint8_t v) {
++    if (std::uint8_t *m = mirror_ram(a, 1)) { *m = v; return; }
++    SlowScope scope(a, true);
++    write_slow(a, v);
++}
++void slow_st16(std::uint32_t a, std::uint16_t v) {
++    if (std::uint8_t *m = mirror_ram(a, 2)) { std::memcpy(m, &v, 2); return; }
++    SlowScope scope(a, true);
++    write_slow(a, v);
++}
++void slow_st32(std::uint32_t a, std::uint32_t v) {
++    if (std::uint8_t *m = mirror_ram(a, 4)) { std::memcpy(m, &v, 4); return; }
++    SlowScope scope(a, true);
++    write_slow(a, v);
++}
++void slow_st64(std::uint32_t a, std::uint64_t v) {
++    if (std::uint8_t *m = mirror_ram(a, 8)) { std::memcpy(m, &v, 8); return; }
++    SlowScope scope(a, true);
++    write_slow(a, v);
++}
  
  void slow_st128(std::uint32_t a, const Reg128 &v) {
++    if (std::uint8_t *m = mirror_ram(a, 16)) {  // NX-2026-11-27-CI
++        std::memcpy(m, &v, 16);
++        return;
++    }
 +    SlowScope scope(a, true);
      const Target t = resolve(a);
      if (t.host) std::memcpy(t.host, &v, 16);
      else if (t.region == Region::Io) hw::write128(t.address, v);
 diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
-index ca8f06c..a206b38 100644
+index ca8f06c..8769dc4 100644
 --- a/runtime/src/system.cpp
 +++ b/runtime/src/system.cpp
 @@ -363,10 +363,21 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
@@ -1052,7 +1220,24 @@ index ca8f06c..a206b38 100644
  void run_vu_thread() {
      gs::queue::role() = gs::queue::Role::Vu;
      gs::queue::Ring &in = gs::queue::vu();
-@@ -445,7 +475,14 @@ void run_vu_thread() {
+@@ -435,7 +465,15 @@ void run_vu_thread() {
+         const std::uint8_t *payload = nullptr;
+         while (in.peek(h, payload)) {
+             switch (h.type) {
+-            case gs::queue::kVif1: vif::transfer(1, payload, h.arg0); break;
++            case gs::queue::kVif1:
++#if defined(__SWITCH__)
++                if (h.arg1 & 0x80000000u) { // NX-2026-11-27-CV: movie piece without pixels
++                    vif::transfer_movie_vu(h.arg0, payload); // NX-2026-11-27-CX: payload = address, serial
++                    break;
++                }
++#endif
++                vif::transfer(1, payload, h.arg0);
++                break;
+             case gs::queue::kVif1Write: vif::write(1, h.arg0, h.arg1); break;
+             case gs::queue::kVuReset:
+                 vif::reset_vu_side();
+@@ -445,7 +483,14 @@ void run_vu_thread() {
                  g_vu_fence.fetch_add(1);
                  gs::queue::notify(g_vu_fence);
                  break;
@@ -1067,3 +1252,134 @@ index ca8f06c..a206b38 100644
              }
              in.pop(h);
          }
+diff --git a/runtime/src/vif.cpp b/runtime/src/vif.cpp
+index c6a718a..4fd850a 100644
+--- a/runtime/src/vif.cpp
++++ b/runtime/src/vif.cpp
+@@ -217,6 +217,15 @@ std::uint32_t data_words(int unit, std::uint32_t cmd) {
+     }
+ }
+ 
++#if defined(__SWITCH__)
++// NX-2026-11-27-CV: VU thread only, see transfer_movie_vu.
++std::uint32_t g_movie_tail_qwc = 0, g_movie_tail_tile = 0;
++std::uint32_t g_movie_tail_serial = 0;  // NX-2026-11-27-CX: g_movie_tail_tile is the piece's address now
++}  // namespace
++extern "C" void gt4_movie_vu_gif_tail(std::uint32_t qwc, std::uint32_t address, std::uint32_t serial); // switch/source/coregs_nx.cpp
++namespace {
++#endif
++
+ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
+     Unit &u = state(unit);
+     const std::uint32_t op = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu, num = (cmd >> 16) & 0xFFu;
+@@ -254,6 +263,19 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
+     }
+     case 0x50: case 0x51:
+         if (shadow(unit)) gif::scan_signals(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
++#if defined(__SWITCH__)
++        else if (g_movie_tail_qwc != 0u && (imm ? imm : 0x10000u) >= g_movie_tail_qwc) {
++            // NX-2026-11-27-CV: the last g_movie_tail_qwc qwords of this DIRECT command are a piece
++            // of a movie picture that came without its pixels (transfer_movie_vu below). What
++            // precedes them (registers, the IMAGE tag) goes to the GS as usual, the piece as a
++            // marked message.
++            const std::uint32_t total = imm ? imm : 0x10000u;
++            const std::uint32_t head = total - g_movie_tail_qwc;
++            if (head) gif::transfer(2, reinterpret_cast<const std::uint8_t *>(data), head);
++            gt4_movie_vu_gif_tail(g_movie_tail_qwc, g_movie_tail_tile, g_movie_tail_serial);
++            g_movie_tail_qwc = 0;
++        }
++#endif
+         else gif::transfer(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
+         break;
+     default:
+@@ -305,8 +327,66 @@ void stats() {
+     }
+ }
+ 
++namespace {
++void feed(int unit, const std::uint8_t *data, std::uint32_t qwc);
++}
++
++#if defined(__SWITCH__)
++// NX-2026-11-27-CV: movie pictures straight to a GPU texture (native/hw_gs/backend_dk/
++// writeback_dk.cpp, top), VIF1 part.
++//
++// The game sends every 16x16 piece of a movie picture as the tail of a VIF1 DIRECT command: the
++// command and the GIF registers come in one piece of DMA data, the pixels in the next, taken
++// straight from the picture buffer. transfer_movie is called on the main thread for such a piece
++// of pixels (`tile` = its macroblock in the buffer). It only acts when the main thread's own VIF
++// state says this data completes a DIRECT command exactly; the VU thread parses the same stream
++// in the same order, so it is in the same state when the message arrives. The message carries no
++// pixels (arg1 = 0x80000000 | tile); the main side still parses the real data, as always.
++// NX-2026-11-27-CX: the message names the piece by its physical address and the serial number of
++// its buffer's content (8 bytes of payload), not by a macroblock number.
++bool transfer_movie(const std::uint8_t *data, std::uint32_t qwc, std::uint32_t address, std::uint32_t serial) {
++    if (!shadow(1)) return false;
++    Unit &u = state(1);
++    if (u.stalled || u.pending.empty()) return false;
++    const std::uint32_t cmd = u.pending[0];
++    const std::uint32_t op = (cmd >> 24) & 0x7Fu;
++    if (op != 0x50u && op != 0x51u) return false;
++    if (u.pending.size() + static_cast<std::size_t>(qwc) * 4u != 1u + static_cast<std::size_t>(data_words(1, cmd))) return false;
++    const std::uint32_t info[2] = {address, serial};
++    gs::queue::vu().post(gs::queue::kVif1, qwc, 0x80000000u, info, sizeof info);
++    feed(1, data, qwc);
++    return true;
++}
++
++// VU thread: the message of transfer_movie. The parser gets zeros in place of the pixels; the
++// DIRECT command they complete sends them on as a marked message (execute, case 0x50).
++void transfer_movie_vu(std::uint32_t qwc, const std::uint8_t *info) {
++    static std::vector<std::uint8_t> zeros(1u << 20);
++    std::uint32_t tile = 0, serial = 0;  // tile: the piece's address
++    std::memcpy(&tile, info, 4);
++    std::memcpy(&serial, info + 4, 4);
++    g_movie_tail_serial = serial;
++    if (static_cast<std::size_t>(qwc) * 16u > zeros.size()) qwc = static_cast<std::uint32_t>(zeros.size() / 16u);
++    g_movie_tail_qwc = qwc;
++    g_movie_tail_tile = tile;
++    feed(1, zeros.data(), qwc);
++    if (g_movie_tail_qwc != 0u) {
++        // Not expected: no DIRECT command took the piece. Its pixels went to the GS as zeros.
++        static unsigned said = 0;
++        if (said++ < 8) std::fprintf(stderr, "[movie-gif] VU side: piece of %u qwords (tile %u) was not the tail of a DIRECT command\n", qwc, tile);
++        g_movie_tail_qwc = 0;
++    }
++}
++#endif
++
+ void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) {
+     if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, qwc, 0, data, qwc * 16);
++    feed(unit, data, qwc);
++}
++
++namespace {
++// NX-2026-11-27-CV: the body of transfer, shared with transfer_movie.
++void feed(int unit, const std::uint8_t *data, std::uint32_t qwc) {
+     Unit &u = state(unit);
+     if (u.pending.empty() && !u.stalled) {
+         const auto *words = reinterpret_cast<const std::uint32_t *>(data);
+@@ -320,6 +400,7 @@ void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) {
+     std::memcpy(u.pending.data() + old, data, static_cast<std::size_t>(qwc) * 16);
+     process(unit);
+ }
++}  // namespace
+ 
+ bool stalled(int unit) { return state(unit).stalled; }
+ 
+diff --git a/runtime/src/vif.hpp b/runtime/src/vif.hpp
+index 45624eb..d8bcbcc 100644
+--- a/runtime/src/vif.hpp
++++ b/runtime/src/vif.hpp
+@@ -14,6 +14,11 @@ void reset();
+ void reset_vu_side();
+ void stats();
+ void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc);
++#if defined(__SWITCH__)
++// NX-2026-11-27-CV: movie picture pieces without their pixels, see vif.cpp.
++bool transfer_movie(const std::uint8_t *data, std::uint32_t qwc, std::uint32_t address, std::uint32_t serial);
++void transfer_movie_vu(std::uint32_t qwc, const std::uint8_t *info);
++#endif
+ bool stalled(int unit);
+ std::uint32_t read(int unit, std::uint32_t reg);
+ void write(int unit, std::uint32_t reg, std::uint32_t value);

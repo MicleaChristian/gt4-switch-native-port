@@ -27,7 +27,8 @@ RUNTIME_OBJS := $(BUILD)/rt_memory.o $(BUILD)/rt_dispatch.o $(BUILD)/rt_system.o
   $(BUILD)/rt_iop_cpu.o $(BUILD)/rt_iop_kernel.o $(BUILD)/rt_iop_libs.o $(BUILD)/rt_iop_hw.o \
   $(BUILD)/rt_iop_spu2.o $(BUILD)/rt_iop_sio2.o $(BUILD)/rt_iop_io.o $(BUILD)/rt_iop_cdvd.o \
   $(BUILD)/rt_iop_sif.o $(BUILD)/rt_iop_cdvdfsv.o \
-  $(BUILD)/vu_sha256.o
+  $(BUILD)/vu_sha256.o \
+  $(BUILD)/gt3r_mpeg2_decoder.o $(BUILD)/gt3r_mpeg2_tables.o $(BUILD)/gt3r_idct.o
 
 # CoreGS (BackendDk): dispatch/options + cpuref stack + deko3d WritebackDk GPU drawer.
 COREGS_OBJS := \
@@ -101,8 +102,13 @@ $(BUILD)/rt_vu_jit.o: $(RUNTIME_SRC)/vu_jit.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 $(BUILD)/rt_vu_jit_web.o: $(RUNTIME_SRC)/vu_jit_web.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
-$(BUILD)/rt_ipu.o: $(IPU_FAST_SRC) | $(BUILD)
-	$(CXX) $(CXXFLAGS_RT) -I"$(RUNTIME_SRC)" -c "$<" -o "$@"
+# NX-2026-11-27-CF: native movie path. The MPEG-2 decoder of GT3 Revisited (MIT), see
+# native/third_party/gt3r_video/LICENSE and NOTICE.md.
+GT3R_VIDEO := $(NATIVE)/third_party/gt3r_video
+$(BUILD)/rt_ipu.o: $(IPU_FAST_SRC) $(NATIVE)/ipu_fast.hpp $(GT3R_VIDEO)/video/mpeg2_decoder.h | $(BUILD)
+	$(CXX) $(CXXFLAGS_RT) -I"$(RUNTIME_SRC)" -I"$(GT3R_VIDEO)" -c "$<" -o "$@"
+$(BUILD)/gt3r_%.o: $(GT3R_VIDEO)/video/%.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS_RT) -O3 -I"$(GT3R_VIDEO)" -c "$<" -o "$@"
 $(BUILD)/vu_sha256.o: $(VU_RECOMP)/sha256.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 $(BUILD)/vu1_generated_table.o: $(VU1_GEN)/vu1_generated.cpp | $(BUILD)

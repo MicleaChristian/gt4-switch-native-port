@@ -24,6 +24,10 @@ struct UploadCommit {
     uint32_t rrh = 0;            // rows covered by this commit
     uint32_t bitsPerPixel = 0;
     bool partial = false;        // true when the transfer was not complete
+    // NX-2026-11-27-DF: rows of the transfer from this commit on, this commit included (the
+    // transfer's declared height less the rows already committed). A transfer that arrives in
+    // pieces can so be judged as a whole by the first piece (backend_dk write_covers_most).
+    uint32_t rowsAhead = 0;
 };
 
 struct LocalMoveCommit {

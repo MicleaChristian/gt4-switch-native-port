@@ -718,8 +718,22 @@ void deko3d_present_destroy() {
   g_alive = false;
 }
 
+// NX-2026-11-27-CL: set by the launcher for an `autostart` run. The default window is then
+// connected once only, by the renderer's deko3d swapchain: no text console before the run and no
+// libnx framebuffer here. Run CK under the Eden emulator: the emulator aborted inside this function,
+// at the second connection to the window (console closed, framebuffer opened). On the console the
+// flag stays 0 unless `autostart` exists. With the flag set there is no CPU present path until the
+// renderer attaches, so a failed renderer start shows nothing.
+extern "C" {
+int gt4_nx_single_window = 0;
+}
+
 bool soft_present_begin() {
 #if defined(__SWITCH__)
+  if (gt4_nx_single_window && !g_gpu) {
+    g_alive = true;
+    return true;
+  }
   // Prefer the proven libnx linear FB. The first deko3d blit path scrambled guest RGBA
   // (pitch/format); keep begin_deko() for the next CoreGS GPU present attempt only.
   if (g_gpu) { // renderer already attached its device: the deko swapchain owns the window

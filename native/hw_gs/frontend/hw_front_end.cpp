@@ -177,6 +177,16 @@ TransferHooks FrontEnd::MakeTransferHooks() {
     return hooks;
 }
 
+}  // namespace hwgs
+// NX-2026-11-28-DS: see the palette load in FrontEnd (beforeLocalRead_). Set by the Switch program.
+extern "C" {
+int gt4_clut_exact_read = 1;
+// NX-2026-11-28-DY: 1 = the whole vertex trace for every batch (the desktop tools need it); the
+// Switch program sets 0 unless `vtrace.on` is present. See FlushBatch.
+int gt4_vertex_trace_full = 1;
+}
+namespace hwgs {
+
 void FrontEnd::SetBeforeLocalRead(std::function<void(const BlockRange&)> callback) {
     beforeLocalRead_ = std::move(callback);
 }
@@ -391,7 +401,15 @@ void FrontEnd::OnTex0Write(uint32_t contextIndex) {
         if (beforeLocalRead_) {
             // CSM1 palettes sit in one page from CBP (a second page covers an unaligned CBP); CSM2 reads a
             // TEXCLUT row anywhere in a CBW-wide buffer, so the whole memory is reported (rare in GT4).
-            const BlockRange range = write.csm == 0 ? BlockRange{write.cbp & ~31u, 64u} : BlockRange{0u, kBlocksTotal};
+            // NX-2026-11-28-DS: a CSM1 palette is 16x16 pixels (256 entries) or 8x2 (16 entries) at
+            // 0,0 of a buffer whose base is CBP: blocks CBP to CBP+3 in every palette format (the
+            // batch test above uses the same four). The two whole pages reported until now reached
+            // into render targets that only lie near the palette. Run DR, race: palettes at 03ea8 and
+            // 03948 caused a write-back of the 64-wide targets at 03ec0 and 03960 in every frame,
+            // two of the three write-backs of such a frame. `clutrange.off` restores the two pages.
+            const BlockRange range = write.csm != 0 ? BlockRange{0u, kBlocksTotal}
+                                     : gt4_clut_exact_read ? BlockRange{write.cbp, 4u}
+                                                           : BlockRange{write.cbp & ~31u, 64u};
             beforeLocalRead_(range);
         }
         if (!inTransferHook_) {
@@ -972,7 +990,34 @@ void FrontEnd::FlushBatch(FlushReason reason) {
             }
             ApplyStRounding(batch_, constantZ);
 
-            if (options_.vertexTrace) {
+            if (options_.vertexTrace && !gt4_vertex_trace_full) {
+                // NX-2026-11-28-DY: bounds only. The trace (ranges of every vertex attribute, the
+                // texel range in double precision, the palette's alpha range) is read by the
+                // desktop renderers; the Switch GPU backend and the CPU renderer behind it read
+                // none of it, yet run DX spent 8.5% of the GS thread computing it and another 4%
+                // decoding the palette for it. The pixel bounds are kept (same rules as
+                // ComputeVertexTrace); everything else stays at its default. `vtrace.on` next to
+                // the program restores the full trace.
+                VertexTrace trace;
+                int32_t x0 = std::numeric_limits<int32_t>::max(), y0 = x0;
+                int32_t x1 = std::numeric_limits<int32_t>::min(), y1 = x1;
+                for (const PrimRecord& record : batch_.prims) {
+                    for (uint32_t k = 0; k < record.count; ++k) {
+                        const Vertex& vertex = batch_.vertices[record.first + k];
+                        x0 = std::min(x0, vertex.x4 >> 4);
+                        x1 = std::max(x1, vertex.x4 >> 4);
+                        y0 = std::min(y0, vertex.y4 >> 4);
+                        y1 = std::max(y1, vertex.y4 >> 4);
+                    }
+                }
+                if (x0 > x1) x0 = x1 = 0;
+                if (y0 > y1) y0 = y1 = 0;
+                trace.xMin = x0;
+                trace.xMax = x1;
+                trace.yMin = y0;
+                trace.yMax = y1;
+                batch_.trace = trace;
+            } else if (options_.vertexTrace) {
                 clut::Palette palette;
                 const clut::Palette* palettePtr = nullptr;
                 if (textured && IsIndexedPsm(tex0::Psm(ctx.tex0))) {

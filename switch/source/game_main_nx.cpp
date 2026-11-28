@@ -28,6 +28,63 @@ void register_generated_vu();
 extern "C" void gt4_vu1_aot_snapshot(std::uint64_t *, std::uint64_t *, std::uint64_t *) __attribute__((weak));
 #endif
 
+// NX-2026-11-27-CC: measuring switch of the video decoder (private/switch-ipu-runtime/ipu.cpp).
+extern "C" {
+extern int gt4_ipu_stub;
+extern int gt4_movie_native;  // NX-2026-11-27-CF: native movie decoding, see ipu.cpp
+extern int gt4_nx_single_window;  // NX-2026-11-27-CL: native/platform/nx/deko3d_present.cpp
+extern int gt4_movie_gpu;         // NX-2026-11-27-CT: native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_big_write_drop;    // NX-2026-11-27-DA: native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_gpu_spin;          // NX-2026-11-27-DB: native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_page_write;        // NX-2026-11-27-DG: native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_frameskip_n, gt4_frameskip_phase;  // NX-2026-11-27-DN: switch/source/coregs_nx.cpp
+extern int gt4_vu_native;         // NX-2026-11-28-DO: switch/source/coregs_nx.cpp
+extern int gt4_vu_native_27a8;    // NX-2026-11-28-EA: switch/source/coregs_nx.cpp
+extern int gt4_gpu_eager;         // NX-2026-11-28-DP: native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_clut_exact_read;   // NX-2026-11-28-DS: native/hw_gs/frontend/hw_front_end.cpp
+extern int gt4_dirty_trim, gt4_tr_on;  // NX-2026-11-28-DS: native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_rb_early;          // NX-2026-11-28-DV: native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_vertex_trace_full; // NX-2026-11-28-DY: native/hw_gs/frontend/hw_front_end.cpp
+}
+
+#if defined(__SWITCH__)
+#include <unistd.h>
+#endif
+namespace {
+// NX-2026-11-27-CK: boot stage marker. Writes one line to stderr.log and asks the file system to
+// commit it, so the line survives when the host dies right after: a PC emulator that aborts keeps
+// only what was committed (run CJ under Eden lost every line after the "logs:" one).
+// NX-2026-11-27-CN: an empty file `bootslow` next to the program makes every marker wait 1.5 s
+// after it is committed, which tells a failure tied to one stage from one that comes at a fixed
+// time whatever the stage (run CM under Eden: death at the same marker with three different code
+// paths behind it).
+// NX-2026-11-27-CO: with `bootslow` each marker also leaves an empty file stageNN.txt next to the
+// program (NN counts the markers). Run CN under Eden: the committed log still ended two markers
+// before the point the timing gave, so the log alone cannot place the failure there; a created
+// file is on the host disk at once.
+bool g_boot_slow = false;
+std::string g_boot_dir;
+int g_boot_index = 0;
+void boot_stage(const char *what) {
+  std::fprintf(stderr, "[boot-stage] %s\n", what);
+#if defined(__SWITCH__)
+  if (!gt4_nx_single_window) { // NX-2026-11-27-CQ: no commit on an `autostart` run, see setvbuf below
+    std::fflush(stderr);
+    fsync(fileno(stderr));
+  }
+  if (g_boot_slow) {
+    char name[32];
+    std::snprintf(name, sizeof name, "/stage%02d.txt", ++g_boot_index);
+    if (std::FILE *f = std::fopen((g_boot_dir + name).c_str(), "wb")) {
+      std::fputs(what, f);
+      std::fclose(f);
+    }
+    svcSleepThread(1'500'000'000ull);
+  }
+#endif
+}
+}  // namespace
+
 namespace {
 
 bool file_readable(const char *path) {
@@ -197,8 +254,17 @@ void switch_host_vblank() {
       svcSleepThread(static_cast<s64>(armTicksToNs(next_tick - now)));
       now = armGetSystemTick();
     }
-    next_tick = std::max(next_tick, now) + period;
-    if (next_tick < now + period / 2) next_tick = now + period;
+    // NX-2026-11-27-CD: the cap is now on the average, not on every single frame. The deadline
+    // advances by one period per frame whatever the frame took, so the frame after a slow one
+    // starts at once until the lost time is made up, up to three periods of it (50 ms); beyond
+    // that the rest is dropped as before. Run CB, video menus: the game decodes one video picture
+    // every second frame (about 55 ms) and the frame between costs about 5 ms, but the old rule
+    // made that short frame wait a whole period after the long one: 28 to 30 frames per second
+    // where the work done allows about 33. Over any stretch the rate still cannot pass 59.94.
+    if (next_tick == 0) next_tick = now;
+    next_tick += period;
+    const std::uint64_t max_debt = period * 3u;
+    if (now > next_tick + max_debt) next_tick = now - max_debt;
   }
 
   if (coregs) {
@@ -285,8 +351,107 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
   if (std::freopen((app + "/stderr" + g_log_tag + ".log").c_str(), "wb", stderr)) {
     // Unbuffered: a crash must not take the last lines with it (stderr is not on a hot path).
     std::setvbuf(stderr, nullptr, _IONBF, 0);
+    // NX-2026-11-27-CQ: on an `autostart` run stderr is buffered (64 KiB) instead. Test for runs
+    // CK to CP under Eden, which died at an ordinary stderr write after the boot markers.
+    if (gt4_nx_single_window) std::setvbuf(stderr, nullptr, _IOFBF, 1u << 16);
   }
   gt4::perf::open_log(app.c_str(), g_log_tag.c_str());
+  // NX-2026-11-27-CC: measuring switch for the video decoder (private/switch-ipu-runtime/ipu.cpp).
+  if (std::filesystem::exists(std::filesystem::path(app) / "ipustub.on")) {
+    gt4_ipu_stub = 1;
+    std::fprintf(stderr, "[gt4-switch] ipustub.on found: video decoder arithmetic skipped, videos show flat grey\n");
+  }
+  // NX-2026-11-27-CF: movies are decoded by a native MPEG-2 decoder unless `nativemovie.off` exists.
+  if (std::filesystem::exists(std::filesystem::path(app) / "nativemovie.off")) {
+    gt4_movie_native = 0;
+    std::fprintf(stderr, "[gt4-switch] nativemovie.off found: movies decoded by the game's own code (slow path)\n");
+  } else {
+    std::fprintf(stderr, "[gt4-switch] native movie decoding on (nativemovie.off turns it off)\n");
+  }
+  // NX-2026-11-27-CT: movie pictures go to the GPU as a texture of their own unless `moviegpu.off`
+  // exists (then the game's uploads of them are emulated as before).
+  if (std::filesystem::exists(std::filesystem::path(app) / "moviegpu.off")) {
+    gt4_movie_gpu = 0;
+    std::fprintf(stderr, "[gt4-switch] moviegpu.off found: movie pictures uploaded through GS memory (slow path)\n");
+  } else {
+    std::fprintf(stderr, "[gt4-switch] movie pictures straight to a GPU texture (moviegpu.off turns it off)\n");
+  }
+  // NX-2026-11-27-DA: `bigdrop.off` restores the write-back before a large upload over a render
+  // target (native/hw_gs/backend_dk/writeback_dk.cpp, write_covers_most).
+  if (std::filesystem::exists(std::filesystem::path(app) / "bigdrop.off")) {
+    gt4_big_write_drop = 0;
+    std::fprintf(stderr, "[gt4-switch] bigdrop.off found: write-back before large uploads over render targets kept\n");
+  }
+  // NX-2026-11-27-DB: `gpuspin.off` keeps the blocking wait for the GPU (writeback_dk.cpp,
+  // State::submit_and_wait).
+  if (std::filesystem::exists(std::filesystem::path(app) / "gpuspin.off")) {
+    gt4_gpu_spin = 0;
+    std::fprintf(stderr, "[gt4-switch] gpuspin.off found: blocking GPU waits\n");
+  }
+  // NX-2026-11-28-DS: write-back avoidance switches and the one-frame GS trace.
+  if (std::filesystem::exists(std::filesystem::path(app) / "clutrange.off")) {
+    gt4_clut_exact_read = 0;
+    std::fprintf(stderr, "[gt4-switch] clutrange.off found: a palette load reports two pages as read\n");
+  }
+  if (std::filesystem::exists(std::filesystem::path(app) / "dirtytrim.off")) {
+    gt4_dirty_trim = 0;
+    std::fprintf(stderr, "[gt4-switch] dirtytrim.off found: uploads over part of a target write it back first\n");
+  }
+  // NX-2026-11-28-DY: the GS front end computes only the pixel bounds of a batch, not the whole
+  // vertex trace (native/hw_gs/frontend/hw_front_end.cpp, FlushBatch). `vtrace.on` restores it.
+  gt4_vertex_trace_full = 0;
+  if (std::filesystem::exists(std::filesystem::path(app) / "vtrace.on")) {
+    gt4_vertex_trace_full = 1;
+    std::fprintf(stderr, "[gt4-switch] vtrace.on found: full vertex trace per batch\n");
+  }
+  // NX-2026-11-28-DV: `rbearly.off` turns the early read-back of narrow targets off
+  // (writeback_dk.cpp, prefetch_narrow).
+  if (std::filesystem::exists(std::filesystem::path(app) / "rbearly.off")) {
+    gt4_rb_early = 0;
+    std::fprintf(stderr, "[gt4-switch] rbearly.off found: no early read-back of narrow targets\n");
+  }
+  if (std::filesystem::exists(std::filesystem::path(app) / "gstrace.on")) {
+    gt4_tr_on = 1;
+    std::fprintf(stderr, "[gt4-switch] gstrace.on found: one frame of GS draws will be traced ([tr] lines)\n");
+  }
+  // NX-2026-11-28-DP: `gpueager.off` restores one GPU submission per wait (writeback_dk.cpp,
+  // State::begin_recording).
+  if (std::filesystem::exists(std::filesystem::path(app) / "gpueager.off")) {
+    gt4_gpu_eager = 0;
+    std::fprintf(stderr, "[gt4-switch] gpueager.off found: command lists are submitted only at waits\n");
+  }
+  // NX-2026-11-27-DG: `pagewrite.off` restores the write-back before a whole-page upload over a
+  // render target (writeback_dk.cpp, Surface::newer_pending).
+  if (std::filesystem::exists(std::filesystem::path(app) / "pagewrite.off")) {
+    gt4_page_write = 0;
+    std::fprintf(stderr, "[gt4-switch] pagewrite.off found: page write-through off\n");
+  }
+  // NX-2026-11-27-DM: off by default now (it breaks the race HUD); `pagewrite.on` turns it on.
+  if (std::filesystem::exists(std::filesystem::path(app) / "pagewrite.on") &&
+      !std::filesystem::exists(std::filesystem::path(app) / "pagewrite.off")) {
+    gt4_page_write = 1;
+    std::fprintf(stderr, "[gt4-switch] pagewrite.on found: page write-through on (race HUD known broken)\n");
+  }
+  // NX-2026-11-28-DO: hand-written VU1 program 0x2058 (tools/vu_recomp/src/vu1_native_2058.hpp).
+  if (std::filesystem::exists(std::filesystem::path(app) / "vunative.off")) {
+    gt4_vu_native = 0;
+    std::fprintf(stderr, "[gt4-switch] vunative.off found: translated VU1 programs only\n");
+  }
+  // NX-2026-11-28-EA: hand-written VU1 program 0x27a8 alone (tools/vu_recomp/src/vu1_native_27a8.hpp).
+  if (std::filesystem::exists(std::filesystem::path(app) / "vunative27a8.off")) {
+    gt4_vu_native_27a8 = 0;
+    std::fprintf(stderr, "[gt4-switch] vunative27a8.off found: VU1 program 0x27a8 runs translated\n");
+  }
+  // NX-2026-11-27-DN: frame skip experiment (switch/source/coregs_nx.cpp, g_fs_gs_frame).
+  for (int n = 4; n >= 2; --n) {
+    if (std::filesystem::exists(std::filesystem::path(app) / ("frameskip" + std::to_string(n)))) {
+      gt4_frameskip_n = n;
+      break;
+    }
+  }
+  if (std::filesystem::exists(std::filesystem::path(app) / "frameskip.phase0")) gt4_frameskip_phase = 0;
+  if (gt4_frameskip_n > 1)
+    std::fprintf(stderr, "[gt4-switch] frame skip: 1 guest frame in %d is drawn (phase %d)\n", gt4_frameskip_n, gt4_frameskip_phase);
   gt4::perf::prof_register("main"); // NX-2026-11-27-BZ: sampling profiler, see perf_nx.hpp
   gt4::perf::prof_start();
   std::fprintf(stderr,
@@ -297,8 +462,12 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
   std::fprintf(stderr, "[gt4-switch] boot elf=%s disc=%s memcard=%s frames=%llu\n", elf.c_str(), iso_path_utf8,
                memcard.c_str(), static_cast<unsigned long long>(max_frames));
 
+  g_boot_slow = std::filesystem::exists(std::filesystem::path(app) / "bootslow"); // NX-2026-11-27-CN
+  g_boot_dir = app;                                                              // NX-2026-11-27-CO
+  boot_stage("register generated code");
   register_generated_code();
   register_generated_vu();
+  boot_stage("registered");
 
   ps2::g_options = ps2::Options{};
   ps2::g_options.pal = false;
@@ -307,15 +476,26 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
   ps2::g_options.memcard_path = memcard;
   ps2::g_options.max_frames = max_frames;
 #if defined(__SWITCH__)
+  boot_stage("padInitializeDefault"); // NX-2026-11-27-CN
   padInitializeDefault(&g_boot_pad);
-  appletUnlockExit();
+  boot_stage("pad done");
+  // NX-2026-11-27-CM: not on an `autostart` run. Run CL under the Eden emulator: the emulator
+  // aborted right after this call, with the window untouched. The exit lock then stays held for
+  // the whole run (the matching appletLockExit calls below only take it once more).
+  if (!gt4_nx_single_window) {
+    boot_stage("appletUnlockExit");
+    appletUnlockExit();
+  }
+  boot_stage("soft_present_begin");
   if (!gt4::platform::nx::soft_present_begin()) {
     std::fprintf(stderr, "[gt4-switch] soft_present_begin failed\n");
     write_halt_log("soft_present_begin failed");
     appletLockExit();
     return 5;
   }
+  boot_stage("soft_present_begin done; coregs start");
   const auto settings = gt4::switch_app::load_settings(std::filesystem::path(app));
+  boot_stage("settings loaded"); // NX-2026-11-27-CP
   if (!settings.coregs) {
     std::fprintf(stderr, "[gt4-switch] WARNING: coregs.off found; donor CPU GS (debug only, very slow)\n");
   } else if ((gt4::switch_app::coregs_set_threaded(!std::filesystem::exists(std::filesystem::path(app) / "gsthread.off")),
@@ -324,12 +504,15 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     std::fprintf(stderr, "[gt4-switch] ERROR: CoreGS start failed; falling back to donor CPU GS (very slow)\n");
     write_halt_log("CoreGS start failed; see stderr.log");
   }
+  boot_stage("coregs block done"); // NX-2026-11-27-CP
   ps2::g_options.on_vblank = switch_host_vblank;
   ps2::set_audio_sink([](const std::int16_t *samples, std::size_t frames) {
     gt4::switch_app::audio_push(samples, frames);
   });
+  boot_stage("audio sink set"); // NX-2026-11-27-CP
 #endif
 
+  boot_stage("coregs started; load_elf");
   std::uint32_t entry = 0;
   if (!ps2::load_elf(elf.c_str(), entry)) {
     std::fprintf(stderr, "[gt4-switch] load_elf failed for %s\n", elf.c_str());
@@ -344,7 +527,9 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     return 4;
   }
   std::vector<std::string> args{elf};
+  boot_stage("ps2::boot");
   ps2::boot(entry, args);
+  boot_stage("ps2::run");
   const int rc = ps2::run();
 #if defined(__SWITCH__)
   ps2::g_options.on_vblank = nullptr;

@@ -79,6 +79,9 @@ public:
 
     // GIF packet data for path 1..3 (16-byte qwords). Path 0 is rejected (IN-312).
     bool GifTransfer(uint32_t path, const std::vector<uint8_t>& bytes);
+    // NX-2026-11-28-DR: the same without a copy when the bytes are aligned for Qword (the Switch
+    // GS thread's packets are).
+    bool GifTransfer(uint32_t path, const uint8_t* bytes, size_t byteCount);
 
     // Privileged write (guest address, 64-bit value). Returns false for unknown addresses.
     bool WritePrivileged(uint32_t address, uint64_t value);

@@ -10,6 +10,10 @@
 #include <switch.h>
 #endif
 
+extern "C" {
+extern int gt4_nx_single_window; // NX-2026-11-27-CL: native/platform/nx/deko3d_present.cpp
+}
+
 using gt4::switch_app::AppSettings;
 using gt4::switch_app::HostInfo;
 using gt4::switch_app::InputState;
@@ -25,6 +29,13 @@ int main(int argc, char *argv[]) {
 
   const auto app_dir = gt4::switch_app::resolve_app_directory();
   AppSettings settings = gt4::switch_app::load_settings(app_dir);
+  // NX-2026-11-27-CL: an `autostart` run connects the window once only (see gt4_nx_single_window),
+  // so the text console is not opened before it.
+  {
+    std::error_code auto_error;
+    gt4_nx_single_window = std::filesystem::exists(app_dir / "autostart", auto_error) ? 1 : 0;
+  }
+  const bool autostart = gt4_nx_single_window != 0;
   gt4::switch_app::present_init(settings);
   gt4::switch_app::pad_init();
   gt4::switch_app::audio_init(settings);
@@ -41,6 +52,19 @@ int main(int argc, char *argv[]) {
   bool running = true;
   bool a_prev = false;
   bool triangle_prev = false;
+
+  // NX-2026-11-27-CJ: an empty file `autostart` next to the program starts the long run at once,
+  // as pressing X would. For runs under a PC emulator, where nobody presses a button; after the
+  // run ends the menu below is shown as usual.
+  if (autostart) {
+    if (status == RuntimeStatus::Ready || status == RuntimeStatus::Ran) {
+      const int rc = gt4::switch_app::runtime_boot_game(iso, app_dir, 0, runtime_message);
+      status = (rc == 0) ? RuntimeStatus::Ready : RuntimeStatus::Failed;
+    }
+    // NX-2026-11-27-CL: back to the usual launcher, with its console.
+    gt4_nx_single_window = 0;
+    gt4::switch_app::present_init(settings);
+  }
 
   while (running) {
 #if defined(__SWITCH__)

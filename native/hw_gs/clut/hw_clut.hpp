@@ -108,6 +108,9 @@ public:
 
     // Decodes the palette a draw sees (chapter 07.5). psm is the draw's format.
     Palette Decode(uint32_t psm, uint32_t cpsm, uint32_t csa, uint64_t texa) const;
+    // NX-2026-11-28-DQ: FNV-1a over the entries Decode returns, with bit 0 set (never 0). Taken
+    // from the same remembered decode, see decodeMemo_.
+    uint32_t DecodeHash(uint32_t psm, uint32_t cpsm, uint32_t csa, uint64_t texa) const;
 
     // Incremented whenever the buffer contents change (batch snapshots use it).
     uint32_t Generation() const { return generation_; }
@@ -133,6 +136,33 @@ private:
     uint32_t cbp1_ = 0;
     uint32_t generation_ = 0;
     bool alwaysLoad_ = false;
+    // NX-2026-11-28-DQ: the last decodes. Every textured batch with an indexed texture decoded
+    // the palette twice (front end for the vertex trace, GPU backend for its texture key) and the
+    // backend hashed the 256 entries again: run DP, race, 8.9% of the GS thread in Decode alone.
+    // A decode depends only on the buffer contents (generation_) and the four arguments, so it is
+    // kept until one of them differs. Used by the GS thread only.
+    struct DecodeMemo {
+        bool valid = false;
+        bool wide = false;  // 256 entries
+        uint32_t generation = 0, cpsm = 0, csa = 0, hash = 0;
+        uint64_t content = 0;  // NX-2026-11-28-DW: key in contentMemo_
+        uint64_t texa = 0;
+        Palette palette;
+    };
+    const DecodeMemo& Decoded(uint32_t psm, uint32_t cpsm, uint32_t csa, uint64_t texa) const;
+    Palette DecodeNow(uint32_t psm, uint32_t cpsm, uint32_t csa, uint64_t texa) const;
+    mutable DecodeMemo decodeMemo_[4];
+    mutable uint32_t decodeMemoNext_ = 0;
+    // NX-2026-11-28-DW: the same decodes by content. Run DV, race: 10% of the GS thread was
+    // still in Decode, because every palette load changes generation_ and the game loads another
+    // palette for nearly every textured batch, so the four entries above only served the second
+    // call of the same batch. The buffer's 512 halfwords are hashed once per generation
+    // (contentHash_), and a decode is kept under that hash and the four arguments in a
+    // direct-mapped table: the palettes of one frame come back in the next.
+    mutable std::vector<DecodeMemo> contentMemo_;  // kContentMemo entries, made at first use
+    mutable uint64_t contentHash_ = 0;
+    mutable uint32_t contentHashGeneration_ = 0;
+    mutable bool contentHashValid_ = false;
 
     // Redundancy filter state (chapter 07.2).
     bool haveLast_ = false;

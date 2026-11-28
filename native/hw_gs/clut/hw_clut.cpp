@@ -516,7 +516,59 @@ void ClutUnit::NoteBlocksWritten(uint32_t blockBegin, uint32_t blockCount) {
     }
 }
 
+// NX-2026-11-28-DQ: see decodeMemo_ in the header.
+const ClutUnit::DecodeMemo& ClutUnit::Decoded(uint32_t format, uint32_t cpsm, uint32_t csa, uint64_t texa) const {
+    const bool wide = (format & 7u) == 3u;
+    for (const DecodeMemo& m : decodeMemo_) {
+        if (m.valid && m.generation == generation_ && m.wide == wide && m.cpsm == cpsm && m.csa == csa && m.texa == texa) return m;
+    }
+    // NX-2026-11-28-DW: by content (see contentMemo_ in the header).
+    constexpr uint32_t kContentMemo = 256u;
+    if (!contentHashValid_ || contentHashGeneration_ != generation_) {
+        uint64_t h = 0x9E3779B97F4A7C15ull;
+        for (uint32_t i = 0; i < 512u; i += 4u) {
+            uint64_t v;
+            std::memcpy(&v, halfwords_ + i, 8);
+            h = (h ^ v) * 0x100000001B3ull;
+            h ^= h >> 29;
+        }
+        contentHash_ = h;
+        contentHashGeneration_ = generation_;
+        contentHashValid_ = true;
+    }
+    uint64_t key = contentHash_;
+    key = (key ^ (static_cast<uint64_t>(cpsm) | (static_cast<uint64_t>(csa) << 8) | (wide ? 1ull << 16 : 0ull))) * 0x100000001B3ull;
+    key = (key ^ texa) * 0x100000001B3ull;
+    key ^= key >> 31;
+    if (contentMemo_.empty()) contentMemo_.resize(kContentMemo);
+    DecodeMemo& c = contentMemo_[static_cast<uint32_t>(key >> 40) % kContentMemo];
+    if (!(c.valid && c.content == key && c.wide == wide && c.cpsm == cpsm && c.csa == csa && c.texa == texa)) {
+        c.valid = true;
+        c.wide = wide;
+        c.cpsm = cpsm;
+        c.csa = csa;
+        c.texa = texa;
+        c.content = key;
+        c.palette = DecodeNow(format, cpsm, csa, texa);
+        uint32_t hash = 2166136261u;
+        for (uint32_t i = 0; i < c.palette.count; ++i) hash = (hash ^ c.palette.entries[i]) * 16777619u;
+        c.hash = hash | 1u;
+    }
+    DecodeMemo& m = decodeMemo_[decodeMemoNext_++ & 3u];
+    m = c;
+    m.generation = generation_;
+    return m;
+}
+
 Palette ClutUnit::Decode(uint32_t format, uint32_t cpsm, uint32_t csa, uint64_t texa) const {
+    return Decoded(format, cpsm, csa, texa).palette;
+}
+
+uint32_t ClutUnit::DecodeHash(uint32_t format, uint32_t cpsm, uint32_t csa, uint64_t texa) const {
+    return Decoded(format, cpsm, csa, texa).hash;
+}
+
+Palette ClutUnit::DecodeNow(uint32_t format, uint32_t cpsm, uint32_t csa, uint64_t texa) const {
     Palette palette;
     palette.count = (format & 7u) == 3u ? 256u : 16u;
     const TexaState state = TexaState::FromRegister(texa);

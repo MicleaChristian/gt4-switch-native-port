@@ -21,7 +21,7 @@ and layout. Its goal is now different, so it lives in its own repository.
 
 GT4Recomp runs the game's recompiled code on top of software models of the PS2's hardware: the VU1 vector unit, the
 Graphics Synthesizer (GS) and the IPU video decoder. On a PC that is fast enough. On a Switch at its stock clock it is
-not: release 0.2.0 reaches 11 to 15 FPS in a race, with whole CPU cores spent imitating PS2 chips.
+not: release 0.2.0, fully emulated, reached 11 to 15 FPS in a race, with whole CPU cores spent imitating PS2 chips.
 
 **The goal of this repository is to remove that hardware layer.** The game's logic and physics stay as recompiled
 code. Everything that feeds the screen is replaced, stage by stage, with code written for the Switch, so that the
@@ -29,8 +29,8 @@ game's draw requests go to the Switch GPU directly instead of passing through an
 
 | Stage | PS2 part replaced | Native replacement | State |
 |---|---|---|---|
-| 1 | IPU video decoder (menu and intro videos) | MPEG-2 decoder on its own CPU core, pictures sent straight to a GPU texture | Working in development builds, not in 0.2.0 |
-| 2 | VU1 vertex programs and the GS | Native renderer: the game's models and draw lists drawn directly with deko3d | In progress |
+| 1 | IPU video decoder (menu and intro videos) | MPEG-2 decoder on its own CPU core, pictures sent straight to a GPU texture | Done, in release 0.3.0 |
+| 2 | VU1 vertex programs and the GS | Native renderer: the game's models and draw lists drawn directly with deko3d | In progress: 2 of 102 VU1 programs have native code (0.3.0) |
 | 3 | Remaining PS2 services (sound, timing, disc) | Native versions, only where measurements show a need | Not started |
 
 Long term, recompiled game code is to be replaced by decompiled, readable source where that is practical.
@@ -40,24 +40,33 @@ Long term, recompiled game code is to be replaced by decompiled, readable source
 How much of the emulated VU1 and GS work has a native replacement. An item counts only when a build that contains
 it has run on a console; "released" means it is in a published release.
 
-![VU1 programs](https://img.shields.io/badge/VU1%20programs%20native-0%20%2F%20102-d73a49?style=for-the-badge)
+![VU1 programs](https://img.shields.io/badge/VU1%20programs%20native-2%20%2F%20102-d29922?style=for-the-badge)
 ![GS workloads](https://img.shields.io/badge/GS%20workloads%20native-1%20%2F%209-d29922?style=for-the-badge)
 
 ```
-VU1 programs   [........................................]    0 / 102    0%
+VU1 programs   [#.......................................]    2 / 102    2%
 GS workloads   [####....................................]    1 / 9     11%
 ```
 
 **VU1.** The game's VU1 microcode is one 16 KiB image. The PC build found 102 entry points in it, and each one is a
 vertex program (transform, lighting, clipping and so on) that today runs as translated PS2 vector code on its own
-CPU core. A program is converted when the objects it draws are drawn by native code and it is no longer run. Which
-program draws what is not mapped yet; that mapping is the first job of stage 2.
+CPU core. A program is converted when hand-written native code does its work and the translated program is no
+longer run for it. Every native program is checked bit for bit on a PC against the translated original, using calls
+captured from the console, before it goes into a build.
 
 | VU1 | Count |
 |---|---|
 | Entry points known | 102 |
-| Role mapped (what it draws) | 0 |
-| Replaced by native code | 0 |
+| Role mapped (what it draws) | 2 |
+| Native code | 2 |
+
+| Program | Role | Native since | Calls handled natively (console run, build EA) |
+|---|---|---|---|
+| `0x2058` | Textured triangle strips, no clipping | 0.3.0 | 191,983 of 191,983 |
+| `0x27a8` | Textured triangle strips with clipping | 0.3.0 | 1,061,481 of 1,326,593 (80%); calls that really need clipping still run the translated program |
+
+The vertex transform still runs on the CPU and its output still goes through the GS model. Moving it to the GPU
+is part of the GS work below.
 
 **GS.** The GS has no programs to count, so it is tracked by workload: each kind of picture the game asks the GS to
 produce. A workload is converted when it reaches the Switch GPU without passing through the GS model (its registers,
@@ -66,7 +75,7 @@ game's draw code is mapped.
 
 | # | GS workload | Native | Released |
 |---|---|---|---|
-| 1 | Video pictures (intro and menu backgrounds) | Yes, development builds | No |
+| 1 | Video pictures (intro and menu backgrounds) | Yes | 0.3.0 |
 | 2 | Menu and 2D interface | No | No |
 | 3 | Race HUD | No | No |
 | 4 | Car models | No | No |
@@ -78,8 +87,27 @@ game's draw code is mapped.
 
 Counts are updated by hand with each release.
 
-Release 0.2.0 is the last version built on the emulated VU1 and GS path. The earlier fork that held it is
+Release 0.2.0 was the last fully emulated version. The earlier fork that held it is
 [gt4-NX-staticrecomp](https://github.com/MicleaChristian/gt4-NX-staticrecomp).
+
+### What changed in 0.3.0
+
+Measured on a first-model Switch, handheld, stock clock, build `NX-2026-11-28-EA`.
+
+- **Native video.** Intro and menu videos are decoded by a native MPEG-2 decoder (from GT3 Revisited, MIT) instead of
+  the emulated IPU, and each picture goes straight to a GPU texture instead of 1,120 small uploads through GS memory.
+  Menus with video: about 25 FPS in 0.2.0, about 54 FPS now.
+- **First native VU1 programs.** The two triangle-strip programs that carry most of the 3D geometry have hand-written
+  native versions (table above).
+- **Graphics thread.** GPU work is submitted while a frame is still being recorded instead of once per frame, narrow
+  render targets are read back early, palettes are decoded once per content, the texture cache no longer thrashes
+  with decal-heavy cars, and uploads are copied faster.
+- **Race speed.** 11 to 15 FPS in 0.2.0, 16 to 37 FPS now (26 on average over 49 fifteen-second windows).
+- New switch files: `moviegpu.off`, `vunative.off`, `vunative27a8.off`, `gpueager.off`, `rbearly.off`,
+  `clutrange.off`, `dirtytrim.off`, each turning one of the changes off for testing.
+
+What still limits a race: all three worker threads are close to full at about 25 FPS (game code, VU1, graphics), so
+60 FPS needs roughly a 2.5 times cut on each. That is the case for the native renderer of stage 2.
 
 > [!IMPORTANT]
 > **You need your own original copy of the game.** This project does not include or distribute Gran Turismo 4. To
@@ -95,28 +123,30 @@ Release 0.2.0 is the last version built on the emulated VU1 and GS path. The ear
 
 **1.0 means a locked 60 FPS on every screen, on a first-model Switch at the stock clock (no overclock).**
 
-![Progress to 1.0](https://img.shields.io/badge/progress%20to%201.0-43%25-d29922?style=for-the-badge)
-![Version](https://img.shields.io/badge/version-0.2.0-1f6feb?style=for-the-badge)
+![Progress to 1.0](https://img.shields.io/badge/progress%20to%201.0-61%25-d29922?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-0.3.0-1f6feb?style=for-the-badge)
 
 ```
-0.2.0  [#################.......................]  43%  ->  1.0 (60 FPS, stock clock)
+0.2.0  [#################.......................]  43%
+0.3.0  [########################................]  61%  ->  1.0 (60 FPS, stock clock)
 ```
 
-| Reference screen | Speed in 0.2.0 | Target | Share of target |
-|---|---|---|---|
-| Car manufacturer menu | 55 FPS | 60 | 92% |
-| Menus with video behind them | 25 FPS | 60 | 42% |
-| Car select | 11 FPS | 60 | 18% |
-| Race (Nürburgring, 6 cars) | 12 FPS | 60 | 20% |
-| **Overall** | | | **43%** |
+| Reference screen | 0.2.0 | 0.3.0 | Target | Share of target |
+|---|---|---|---|---|
+| Car manufacturer menu | 55 FPS | 55 FPS (not measured again) | 60 | 92% |
+| Menus with video behind them | 25 FPS | 54 FPS | 60 | 90% |
+| Car select | 11 FPS | 11 FPS (not measured again for this release) | 60 | 18% |
+| Race (6 cars) | 12 FPS | 26 FPS | 60 | 44% |
+| **Overall** | **43%** | | | **61%** |
 
 How the number is made: each screen's average speed divided by 60, capped at 100%, then the plain average of the four
 screens. Speeds are 15-second averages from the built-in logs, measured on a first-model Switch, handheld, stock clock
-(CPU 1020 MHz, GPU 307 MHz), on 2026-11-27. The number only moves when a measured run moves it.
+(CPU 1020 MHz, GPU 307 MHz), on 2026-11-27 (0.2.0) and 2026-11-28 (0.3.0). The number only moves when a measured
+run moves it; a screen that was not measured again keeps its last measured speed.
 
-With the console overclocked (CPU 1785 MHz) the race runs at about 20 FPS; that does not count toward 1.0.
+Overclocked speeds do not count toward 1.0.
 
-What already works (0.2.0, still on the emulated VU1 and GS path):
+What already works:
 
 - The game's own code (EE) and its VU1 vertex programs run as precompiled native ARM code. Nothing is translated
   while the game runs.
@@ -161,7 +191,7 @@ Design notes: [docs/SWITCH-PORT-PLAN.md](docs/SWITCH-PORT-PLAN.md),
 
 Download the latest [release](https://github.com/MicleaChristian/gt4-switch-native-port/releases):
 
-1. Unpack `GT4Recomp-NX-0.2.0.zip` and copy the folder `sd/switch` onto the root of the SD card. You now have
+1. Unpack `GT4-Switch-Native-Port-0.3.0.zip` and copy the folder `sd/switch` onto the root of the SD card. You now have
    `switch/GT4/gt4recomp.nro`.
 2. Copy your `.iso` into `switch/GT4/` (the card must be exFAT if the image is larger than 4 GiB).
 3. On a PC with Python 3, make `core.elf` from your own disc image with the tool in the zip (`tools/make-core-elf.cmd`

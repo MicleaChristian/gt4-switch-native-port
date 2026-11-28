@@ -27,3 +27,11 @@ GSdx is the PCSX2 GS renderer of the PCSX2 project (https://pcsx2.net; the proje
 launcher offers it as the Graphics renderer "GSdx". It is the separate program `gt4-gs.exe`, built from the GPL-3.0-or-later
 fork `moesuito/gt4recomp-gs` (based on PCSX2 v2.8.2), downloaded only when it is selected. It runs in its own process and
 is not part of GT4Recomp's MIT code; the release archive carries its licence and source.
+
+## GT3 Revisited MPEG-2 decoder (Switch port)
+
+The Switch port decodes the game's movies with the MPEG-2 video decoder of GT3 Revisited
+(https://github.com/matt-pulsipher/GT3-revisited, Switch fork https://github.com/tomplayer07/GT3-revisited-switch),
+copyright (c) 2026 Matthew Pulsipher and the GT3 Revisited contributors, MIT licence. The files are in
+`native/third_party/gt3r_video/` with the licence text; `mpeg2_decoder.h` and `mpeg2_decoder.cpp` carry two small
+additions marked "GT4Recomp NX additions".

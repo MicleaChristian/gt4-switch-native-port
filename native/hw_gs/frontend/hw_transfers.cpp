@@ -169,6 +169,7 @@ void TransferUnit::Commit(bool complete, TransferReason reason) {
 
 void TransferUnit::CommitFrom(const uint8_t* data, size_t byteCount, bool complete) {
     UploadCommit commit = pending_;
+    commit.rowsAhead = pending_.rrh;  // NX-2026-11-27-DF
 
     if (complete) {
         commit.rrh = pending_.rrh;

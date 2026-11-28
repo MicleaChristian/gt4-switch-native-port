@@ -592,10 +592,26 @@ bool g_uploadTablesEnabled = true;  // cleared by the host comparison test only
 
 namespace {
 
+}  // namespace
+}  // namespace hwgs::memory
+// NX-2026-11-28-DX: pixels stored by the table path of hostToLocal, by transfer format: 32-bit,
+// 8-bit, 4-bit. Totals; the Switch GPU backend prints them (writeback_dk.cpp).
+extern "C" {
+unsigned long long gt4_upload_pixels[3] = {0, 0, 0};
+}
+namespace hwgs::memory {
+namespace {
+
 struct UploadTable {
     std::vector<std::uint16_t> offset;
     std::vector<std::uint8_t> shift;
     int state = 0;
+    // NX-2026-11-28-DX: 32-bit formats only. True when, in every row of the page, the eight
+    // pixels that start at a multiple of 8 lie at byte offsets o, o+4, o+16, o+20, o+32, o+36,
+    // o+48, o+52 from the first one (four pairs, 16 bytes apart: one row of a block). Checked
+    // against the table itself when it is built, so the copy below needs one look-up per eight
+    // pixels instead of one per pair.
+    bool groups8 = false;
 };
 
 const UploadTable& uploadTable(std::size_t tableIndex, const PsmInfo& info, std::uint32_t bpp) {
@@ -619,6 +635,17 @@ const UploadTable& uploadTable(std::size_t tableIndex, const PsmInfo& info, std:
             }
             table.offset[i] = static_cast<std::uint16_t>(offset);
             table.shift[i] = static_cast<std::uint8_t>(location.bitShift & 4u);
+        }
+        // NX-2026-11-28-DX: see UploadTable::groups8.
+        if (table.state == 1 && bpp == 32u && info.pageWidth % 8u == 0u && info.pageWidth != 0u &&
+            source.size() % info.pageWidth == 0u) {
+            static constexpr std::uint32_t kStep[8] = {0u, 4u, 16u, 20u, 32u, 36u, 48u, 52u};
+            bool ok = true;
+            for (std::size_t i = 0; i + 8u <= source.size() && ok; i += 8u) {
+                const std::uint32_t first = table.offset[i];
+                for (std::uint32_t k = 0; k < 8u && ok; ++k) ok = table.offset[i + k] == first + kStep[k];
+            }
+            table.groups8 = ok;
         }
     }
     return table;
@@ -659,14 +686,47 @@ std::uint32_t hostToLocal(LocalMemory& memory,
                     const std::uint32_t inPage = x & (pageWidth - 1u);
                     const std::uint32_t count = spanEnd - x;
                     if (bpp == 32u) {
-                        for (std::uint32_t k = 0; k < count; ++k, ++index) {
-                            std::memcpy(bytes + ((base + rowOffset[inPage + k]) & kLocalMemoryMask), src + index * 4u, 4);
+                        // NX-2026-11-27-CS: in the 32-bit layouts the pixels of a row sit in memory in
+                        // pairs (words 0,1 then 4,5 then 8,9 ... of a column), so two neighbours go in
+                        // one 8-byte copy whenever the table says the second follows the first. Same
+                        // bytes stored. Run CR: this loop was 31% of the GS thread in the menus that
+                        // show a movie (3.5 MiB of 32-bit pixels uploaded per frame).
+                        std::uint32_t k = 0;
+                        gt4_upload_pixels[0] += count; // NX-2026-11-28-DX
+                        while (k < count) {
+                            const std::uint32_t offset = rowOffset[inPage + k];
+                            const std::uint32_t at = (base + offset) & kLocalMemoryMask;
+                            // NX-2026-11-28-DX: eight pixels of one block row in four fixed copies
+                            // (see UploadTable::groups8). Same bytes stored. Run DW, race: this
+                            // function was 10% of the GS thread.
+                            if (table.groups8 && ((inPage + k) & 7u) == 0u && k + 8u <= count && at + 56u <= kLocalMemoryBytes) {
+                                const std::uint8_t* from = src + index * 4u;
+                                std::uint8_t* to = bytes + at;
+                                std::memcpy(to, from, 8);
+                                std::memcpy(to + 16, from + 8, 8);
+                                std::memcpy(to + 32, from + 16, 8);
+                                std::memcpy(to + 48, from + 24, 8);
+                                k += 8u;
+                                index += 8u;
+                                continue;
+                            }
+                            if (k + 1u < count && rowOffset[inPage + k + 1u] == offset + 4u && at + 8u <= kLocalMemoryBytes) {
+                                std::memcpy(bytes + at, src + index * 4u, 8);
+                                k += 2u;
+                                index += 2u;
+                            } else {
+                                std::memcpy(bytes + at, src + index * 4u, 4);
+                                ++k;
+                                ++index;
+                            }
                         }
                     } else if (bpp == 8u) {
+                        gt4_upload_pixels[1] += count; // NX-2026-11-28-DX
                         for (std::uint32_t k = 0; k < count; ++k, ++index) {
                             bytes[(base + rowOffset[inPage + k]) & kLocalMemoryMask] = src[index];
                         }
                     } else {
+                        gt4_upload_pixels[2] += count; // NX-2026-11-28-DX
                         for (std::uint32_t k = 0; k < count; ++k, ++index) {
                             const std::uint32_t value = (index & 1u) ? (src[index >> 1] >> 4) : (src[index >> 1] & 0x0Fu);
                             std::uint8_t& b = bytes[(base + rowOffset[inPage + k]) & kLocalMemoryMask];

@@ -20,6 +20,7 @@
 
 #if defined(__SWITCH__)
 #include <deko3d.h>
+#include <switch.h> // NX-2026-11-27-DB: armGetSystemTick for the polling GPU wait
 #if defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #endif
@@ -28,6 +29,271 @@
 #include "gs_draw_fsh_dksh.hpp"
 #include "gs_draw_vsh_dksh.hpp"
 #endif
+
+// NX-2026-11-27-CT: movie pictures straight to a GPU texture.
+//
+// The game shows a movie by uploading every picture to GS memory as 16-pixel-wide pieces (1120
+// macroblocks of a 640x448 picture, every frame, whether the picture is new or not) and drawing
+// that area as a texture. Run CR, menus with a movie behind them: 3.5 MiB a frame through the two
+// queues, the swizzle into GS memory (31% of the GS thread), a hash, a decode of 1024x512 texels
+// and a 2 MiB texture upload; GS thread 95% busy, 46 fps.
+//
+// The native movie decoder (private/switch-ipu-runtime/ipu.cpp) already holds each picture whole.
+// So:
+//   - the decoder publishes every converted picture here (gt4_movie_gpu_publish_tiles);
+//   - the main thread sends the game's movie pieces without their pixels, marked as such
+//     (gt4_movie_gif_tile in switch/source/coregs_nx.cpp);
+//   - the GS thread feeds the parser zeros for them and the upload sink asks gt4_movie_gpu_commit,
+//     which checks that the piece lands where the picture's layout says and then has the write
+//     skipped. GS memory is not written for these pieces;
+//   - draw_batch, for a texture at the address the pieces went to, uses the published picture
+//     instead of decoding GS memory.
+// Anything that does not fit (a piece somewhere unexpected, another format) switches the whole
+// path off for the session (gt4_movie_gpu = 0), with a log line; the game's uploads then go the
+// old way again. When the pieces stop coming the last picture is written to GS memory once, so
+// what the game left there is what it expects. `moviegpu.off` next to the program keeps the old
+// path from the start.
+#include <mutex>
+#include <span>
+
+namespace gt4_movie_gpu_ns {
+struct MovieGpu {
+  std::mutex lock;                   // guards front, w, h, serial
+  std::vector<std::uint8_t> front;   // row-major RGBA, as the game's pieces hold it
+  std::vector<std::uint8_t> back;    // main thread only
+  int w = 0, h = 0;
+  std::uint64_t serial = 0;
+  // GS thread only from here on.
+  bool active = false;
+  unsigned dbp = 0, dbw = 0, ox = 0, oy = 0;
+  // NX-2026-11-27-CW: which macroblock of the picture each 16x16 tile of the destination holds
+  // (tile x, y up to 64 each, so a 1024x1024 area). Run CV: the main menu sends the picture as two
+  // halves, macroblock rows 0 to 13 in some frames and rows 14 to 27 in others, both to rows 0 to
+  // 13 of the destination; build CT assumed macroblock N always lands at position N and switched
+  // itself off at the first second half. kUntouched: never a movie piece (texel 0 in the texture);
+  // kMemory: was one, then an ordinary upload went over it (read from GS memory when the texture
+  // is built). map_gen counts changes and is part of the texture key.
+  // NX-2026-11-27-CX: an entry is now the tile's place in the game's own picture buffer and the
+  // serial of that buffer's content (physical address | serial << 32); the picture is read from
+  // guest memory when the texture is built, nothing is published or copied (run CW: the game
+  // shows a buffer older than the last converted one, so "the published picture" was the wrong
+  // one after a few frames and its pieces were not recognised).
+  static constexpr std::uint64_t kUntouched = 0, kMemory = 1;
+  static constexpr unsigned kMapTiles = 64u;
+  std::vector<std::uint64_t> src_of = std::vector<std::uint64_t>(kMapTiles * kMapTiles, kUntouched);
+  std::uint64_t pending_piece = 0; // address | serial << 32 of the marked message being parsed, 0 = none
+  std::uint64_t map_gen = 0;
+  unsigned used_w = 0, used_h = 0; // tiles: extent of the destination that holds movie pieces
+  std::uint64_t frame = 0, last_tile_frame = 0;
+  int pending_tile = -1;
+  std::uint64_t tiles = 0, binds = 0, fills = 0, mismatches = 0, ends = 0;
+  // NX-2026-11-27-CU: every upload of the window by destination and shape (key = dbp | psm << 16 |
+  // w << 24 | h << 36), count and pixels. Run CT: no piece was ever recognised, and the arcade menu
+  // uploads 2.4 MiB a frame more than the movie picture; this says what and where to.
+  struct Shape {
+    std::uint32_t n = 0;
+    std::uint64_t pixels = 0;
+    std::uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0; // first and last position seen
+  };
+  std::unordered_map<std::uint64_t, Shape> shapes;
+};
+MovieGpu g;
+} // namespace gt4_movie_gpu_ns
+
+extern "C" {
+int gt4_movie_gpu = 1; // read by the main thread; cleared by the GS thread on a mismatch
+extern int gt4_gs_movie_data;
+extern int (*gt4_gs_movie_commit_hook)(int flagged, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y,
+                                       unsigned w, unsigned h);
+
+// Main thread (the movie's guest thread): `tiles` is the game's picture buffer, macroblocks of
+// 16x16 RGBA pixels stored column by column.
+void gt4_movie_gpu_publish_tiles(const std::uint8_t *tiles, int mbw, int mbh) {
+  auto &m = gt4_movie_gpu_ns::g;
+  if (!gt4_movie_gpu || mbw <= 0 || mbh <= 0) return;
+  const int w = mbw * 16, h = mbh * 16;
+  m.back.resize(static_cast<std::size_t>(w) * h * 4u);
+  for (int mx = 0; mx < mbw; ++mx) {
+    for (int my = 0; my < mbh; ++my) {
+      const std::uint8_t *src = tiles + (static_cast<std::size_t>(mx) * mbh + my) * 1024u;
+      std::uint8_t *dst = m.back.data() + (static_cast<std::size_t>(my) * 16u * w + static_cast<std::size_t>(mx) * 16u) * 4u;
+      for (int row = 0; row < 16; ++row) std::memcpy(dst + static_cast<std::size_t>(row) * w * 4u, src + row * 64, 64);
+    }
+  }
+  std::lock_guard<std::mutex> guard(m.lock);
+  m.front.swap(m.back);
+  m.w = w;
+  m.h = h;
+  ++m.serial;
+}
+
+// GS thread: the marked message about to be parsed is the piece at this physical address of the
+// guest's memory, from a buffer whose content has this serial number (NX-2026-11-27-CX).
+extern const unsigned char *gt4_guest_ram(void);
+extern unsigned gt4_guest_ram_bytes(void);
+void gt4_movie_gpu_tile(unsigned address, unsigned serial) {
+  auto &m = gt4_movie_gpu_ns::g;
+  if (m.pending_piece == 0u) m.pending_piece = static_cast<std::uint64_t>(address) | (static_cast<std::uint64_t>(serial) << 32);
+}
+
+// GS thread, once per presented frame.
+void gt4_movie_gpu_present() {
+  auto &m = gt4_movie_gpu_ns::g;
+  ++m.frame;
+  if (m.frame % 600u == 0u) {
+    // NX-2026-11-27-CU: the eight shapes with the most pixels.
+    std::vector<std::pair<std::uint64_t, gt4_movie_gpu_ns::MovieGpu::Shape>> top(m.shapes.begin(), m.shapes.end());
+    std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.pixels > b.second.pixels; });
+    for (std::size_t i = 0; i < top.size() && i < 8u; ++i) {
+      const std::uint64_t k = top[i].first;
+      const auto &v = top[i].second;
+      std::fprintf(stderr,
+                   "[upload-shapes] f=%llu #%u dbp=%05x psm=%02x %ux%u: %u uploads/600f, %.2f MiB of pixels, first at %u,%u last "
+                   "at %u,%u\n",
+                   static_cast<unsigned long long>(m.frame), static_cast<unsigned>(i + 1u), static_cast<unsigned>(k & 0xFFFFu),
+                   static_cast<unsigned>((k >> 16) & 0xFFu), static_cast<unsigned>((k >> 24) & 0xFFFu),
+                   static_cast<unsigned>((k >> 36) & 0xFFFu), v.n, static_cast<double>(v.pixels) * 4.0 / 1048576.0, v.x0, v.y0,
+                   v.x1, v.y1);
+    }
+    m.shapes.clear();
+  }
+  if (m.frame % 600u == 0u && (m.tiles || m.mismatches))
+    std::fprintf(stderr,
+                 "[movie-gpu] f=%llu pieces_skipped=%llu texture_binds=%llu pictures_filled=%llu ends=%llu "
+                 "mismatches=%llu active=%d enabled=%d\n",
+                 static_cast<unsigned long long>(m.frame), static_cast<unsigned long long>(m.tiles),
+                 static_cast<unsigned long long>(m.binds), static_cast<unsigned long long>(m.fills),
+                 static_cast<unsigned long long>(m.ends), static_cast<unsigned long long>(m.mismatches), m.active ? 1 : 0,
+                 gt4_movie_gpu);
+}
+
+// GS thread, from the upload sink for every HOST->LOCAL commit. Returns 1 when the write is to be
+// skipped (a movie piece in its expected place).
+int gt4_movie_gpu_commit(int flagged, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w,
+                         unsigned h) {
+  auto &m = gt4_movie_gpu_ns::g;
+  if (m.shapes.size() < 4096u) { // NX-2026-11-27-CU
+    auto &sh = m.shapes[static_cast<std::uint64_t>(dbp & 0xFFFFu) | (static_cast<std::uint64_t>(psm & 0xFFu) << 16) |
+                        (static_cast<std::uint64_t>(w & 0xFFFu) << 24) | (static_cast<std::uint64_t>(h & 0xFFFu) << 36)];
+    if (sh.n == 0u) {
+      sh.x0 = x;
+      sh.y0 = y;
+    }
+    sh.x1 = x;
+    sh.y1 = y;
+    ++sh.n;
+    sh.pixels += static_cast<std::uint64_t>(w) * h;
+  }
+  using MG = gt4_movie_gpu_ns::MovieGpu;
+  if (!flagged) {
+    if (m.active && dbp == m.dbp) {
+      // NX-2026-11-27-CW: an ordinary upload into the movie's area (run CV: the game puts another
+      // 16x16 image at 0,0 of the same address every frame, before the picture). The write goes
+      // to GS memory as usual; the tiles it covers are read from there until a movie piece lands
+      // on them again. Another pixel format cannot be mapped to tiles: then the path is left.
+      if (psm == 0u && w != 0u && h != 0u && x + w <= MG::kMapTiles * 16u && y + h <= MG::kMapTiles * 16u) {
+        for (unsigned ty = y / 16u; ty <= (y + h - 1u) / 16u; ++ty) {
+          for (unsigned tx = x / 16u; tx <= (x + w - 1u) / 16u; ++tx) {
+            std::uint64_t &src = m.src_of[ty * MG::kMapTiles + tx];
+            if (src > MG::kMemory) {
+              src = MG::kMemory;
+              ++m.map_gen;
+            }
+          }
+        }
+      } else {
+        m.active = false;
+        ++m.ends;
+        std::fill(m.src_of.begin(), m.src_of.end(), MG::kUntouched);
+        ++m.map_gen;
+        static unsigned said = 0;
+        if (said++ < 8)
+          std::fprintf(stderr,
+                       "[movie-gpu] upload of another kind to the movie area (dbp=%05x psm=%02x %ux%u at %u,%u): texture "
+                       "path left\n",
+                       dbp, psm, w, h, x, y);
+      }
+    }
+    return 0;
+  }
+  const std::uint64_t piece = m.pending_piece;
+  m.pending_piece = 0;
+  const std::uint32_t address = static_cast<std::uint32_t>(piece);
+  const unsigned rows = h / 16u;
+  // The piece is `rows` tiles of 1024 bytes, one under the other on the screen.
+  bool ok = gt4_movie_gpu && address > 1u && psm == 0u && w == 16u && h >= 16u && (h % 16u) == 0u && (x % 16u) == 0u &&
+            (y % 16u) == 0u && x / 16u < MG::kMapTiles && y / 16u + rows <= MG::kMapTiles &&
+            static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(rows) * 1024u <= gt4_guest_ram_bytes();
+  if (ok && m.active && dbp != m.dbp) ok = false;
+  if (!ok) {
+    ++m.mismatches;
+    if (gt4_movie_gpu)
+      std::fprintf(stderr,
+                   "[movie-gpu] piece does not fit, path switched off: address=0x%08X dbp=%05x dbw=%u psm=%02x rect=%ux%u at "
+                   "%u,%u | movie dbp=%05x active=%d\n",
+                   address, dbp, dbw, psm, w, h, x, y, m.dbp, m.active ? 1 : 0);
+    gt4_movie_gpu = 0;
+    m.active = false;
+    return 0;
+  }
+  if (!m.active) {
+    m.active = true;
+    m.dbp = dbp;
+    m.dbw = dbw;
+    m.used_w = m.used_h = 0;
+    std::fill(m.src_of.begin(), m.src_of.end(), MG::kUntouched);
+    ++m.map_gen;
+    static unsigned said = 0;
+    if (said++ < 8)
+      std::fprintf(stderr, "[movie-gpu] texture path on: dbp=%05x dbw=%u, first piece %ux%u at %u,%u from guest 0x%08X\n", dbp, dbw,
+                   w, h, x, y, address);
+  }
+  for (unsigned i = 0; i < rows; ++i) {
+    std::uint64_t &src = m.src_of[(y / 16u + i) * MG::kMapTiles + x / 16u];
+    const std::uint64_t want = piece + static_cast<std::uint64_t>(i) * 1024u;
+    if (src != want) {
+      src = want;
+      ++m.map_gen;
+    }
+  }
+  m.used_w = std::max(m.used_w, x / 16u + 1u);
+  m.used_h = std::max(m.used_h, y / 16u + rows);
+  m.last_tile_frame = m.frame;
+  m.tiles += rows;
+  return 1;
+}
+} // extern "C"
+
+namespace {
+[[maybe_unused]] const int g_movie_gpu_registered = (gt4_gs_movie_commit_hook = gt4_movie_gpu_commit, 0);
+}
+
+extern "C" {
+// NX-2026-11-27-DC: off. Run DB hung in the start-up self-test, at the first wait: the polling
+// wait below never returned on the console (cause not found; deko3d's source is not at hand).
+// The code stays for a later look; nothing sets this to 1.
+int gt4_gpu_spin = 0; // NX-2026-11-27-DB: 0 with `gpuspin.off` (switch/source/game_main_nx.cpp)
+int gt4_fs_skip_draw = 0; // NX-2026-11-27-DN: set per guest frame by switch/source/coregs_nx.cpp (frame skip)
+// NX-2026-11-28-DP: command lists go to the GPU while the frame is still being recorded (see
+// State::begin_recording). 0 with `gpueager.off` (switch/source/game_main_nx.cpp).
+int gt4_gpu_eager = 1;
+unsigned long long gt4_gpu_eager_submits = 0; // lists sent early, total
+// NX-2026-11-28-DR: trace of one guest frame, `[tr]` lines. Run DQ, race: in some views three
+// 64-pixel-wide targets (03960, 03ec0, 03e00) are written back every frame (2 to 3 write-backs,
+// 4 to 15 ms). What the game does with them is not known from the cause counters alone. After
+// the 400th write-back of a target with FBW 1 or 2, every draw, every memory access above block
+// 0x3700 and every write-back of the next whole frame is printed, once per run.
+int gt4_tr_state = 0;            // 0 waiting, 1 armed, 2 tracing, 3 done
+int gt4_tr_on = 0;               // NX-2026-11-28-DS: the trace runs only with `gstrace.on` (it stalls the game for a moment)
+unsigned gt4_tr_narrow = 0, gt4_tr_lines = 0;
+// NX-2026-11-28-DS: see write_trims_dirty. 0 with `dirtytrim.off`.
+int gt4_dirty_trim = 1;
+// NX-2026-11-28-DV: early read-back of narrow targets, see prefetch_narrow. 0 with `rbearly.off`.
+int gt4_rb_early = 1;
+extern unsigned long long gt4_upload_pixels[3]; // NX-2026-11-28-DX: native/hw_gs/memory/hw_memory.cpp
+unsigned long long gt4_rb_early_copies = 0, gt4_rb_early_hits = 0, gt4_rb_early_misses = 0;
+unsigned long long gt4_dirty_trims = 0, gt4_dirty_trim_flushes = 0;
+}
 
 namespace hwgs::dk {
 namespace {
@@ -51,6 +317,7 @@ struct HistVal {
   std::uint64_t bytes = 0;
 };
 std::unordered_map<std::uint64_t, HistVal> g_cover_hist, g_flush_hist, g_trim_hist;
+std::unordered_map<std::uint64_t, HistVal> g_coh_hist; // NX-2026-11-27-DK
 int g_trim_from = 0;
 // Texture slots given to another texture, per size class (see kTexClasses).
 std::uint32_t g_tex_evict[8] = {};
@@ -109,10 +376,14 @@ unsigned long long g_upload_prev[3] = {0, 0, 0};
 extern "C" {
 struct Gt4GsWriteInfo {
   unsigned valid, base, bw, psm, x0, y0, w, h, page_rows, page_w, exact_first, exact_blocks;
+  unsigned ahead_first, ahead_blocks; // NX-2026-11-27-DF, see cpuref_memory.cpp
 };
 extern Gt4GsWriteInfo gt4_gs_write_info;
 }
 std::uint32_t g_write_drops = 0;
+// NX-2026-11-27-DB: polling wait for the GPU (State::submit_and_wait).
+std::uint32_t g_spin_done = 0, g_spin_late = 0;
+std::uint64_t g_spin_ticks = 0;
 std::uint32_t g_superseded = 0; // NX-2026-11-27-BN: pending write-backs dropped under a full cover (per window)
 struct ProfScope {
   std::uint64_t &acc;
@@ -605,6 +876,55 @@ bool decode_texture(const hwgs::Batch &batch, memory::LocalMemory &local, const 
   return true;
 }
 
+// NX-2026-11-27-CT: the texels of the published movie picture, in place of decode_texture.
+// NX-2026-11-27-CW: built tile by tile from the destination map (see MovieGpu::src_of): a tile
+// holding macroblock N gets that macroblock of the published picture, a tile an ordinary upload
+// went over is read from GS memory, the rest is 0. A CT24 texture gets its alpha from TEXA as a
+// decode would give it.
+bool movie_fill_texture(memory::LocalMemory &local, std::vector<std::uint32_t> &out, uint32_t tw, uint32_t th,
+                        uint32_t psm_code, uint64_t texa) {
+  using MG = gt4_movie_gpu_ns::MovieGpu;
+  auto &m = gt4_movie_gpu_ns::g;
+  ProfScope prof_decode(g_prof.decode);
+  out.assign(static_cast<std::size_t>(tw) * th, 0u);
+  const auto cpsm = memory::decodePsm(0u);
+  if (!cpsm) return false;
+  const memory::BufferView view{m.dbp, m.dbw, *cpsm};
+  {
+    // NX-2026-11-27-CX: each tile straight from the game's picture buffer (1024 bytes, 16 rows of
+    // 16 pixels). The game does not write a buffer it is showing, and a buffer written again gets
+    // a new serial, which changes the texture key.
+    const unsigned char *ram = gt4_guest_ram();
+    const unsigned ram_bytes = gt4_guest_ram_bytes();
+    const unsigned tiles_x = std::min<unsigned>(std::min<unsigned>(tw / 16u, MG::kMapTiles), m.used_w);
+    const unsigned tiles_y = std::min<unsigned>(std::min<unsigned>(th / 16u, MG::kMapTiles), m.used_h);
+    for (unsigned ty = 0; ty < tiles_y; ++ty) {
+      for (unsigned tx = 0; tx < tiles_x; ++tx) {
+        const std::uint64_t src = m.src_of[ty * MG::kMapTiles + tx];
+        std::uint32_t *dst = out.data() + static_cast<std::size_t>(ty) * 16u * tw + tx * 16u;
+        if (src > MG::kMemory) {
+          const std::uint32_t address = static_cast<std::uint32_t>(src);
+          if (static_cast<std::uint64_t>(address) + 1024u > ram_bytes) continue;
+          const unsigned char *from = ram + address;
+          for (unsigned row = 0; row < 16u; ++row) std::memcpy(dst + static_cast<std::size_t>(row) * tw, from + row * 64u, 64);
+        } else if (src == MG::kMemory) {
+          std::uint32_t texels[256];
+          local.readRect(view, tx * 16u, ty * 16u, 16u, 16u, texels);
+          for (unsigned row = 0; row < 16u; ++row) std::memcpy(dst + static_cast<std::size_t>(row) * tw, texels + row * 16u, 64);
+        }
+      }
+    }
+  }
+  if (psm_code == hwgs::psm::kCt24) {
+    for (auto &p : out) {
+      const uint32_t rgb = p & 0x00FFFFFFu;
+      p = rgb | (texa_alpha(rgb, false, texa) << 24);
+    }
+  }
+  ++m.fills;
+  return true;
+}
+
 struct VertexSetup {
   bool tme = false, fst = false, flat = false;
   float tex_w = 1.f, tex_h = 1.f;
@@ -789,9 +1109,13 @@ struct TexClass {
 // 16 KiB (38, 65 and 103 per frame) and none of 1 MiB: 3 / 8 / 8 / 72 / 128 / 192 slots, 53 MiB.
 // NX-2026-11-27-BB: run BA still re-used 9193 slots of 16 KiB per 60 frames in the race (about
 // 150 per frame beyond the 192 held): 3 / 6 / 8 / 64 / 160 / 768 slots, 60 MiB.
+// NX-2026-11-28-DU: run DS, race with cars that carry detailed decals: about 21 slots of the
+// 512 KiB class re-used in every frame (1200 to 1320 per 60 frames, none in the other large
+// classes), each one a 512x256 texture decoded and uploaded again: 10 MiB of texture upload per
+// frame and 10 to 15 fps. 8 -> 40 slots of that class: 3 / 6 / 40 / 64 / 160 / 768, 76 MiB.
 constexpr TexClass kTexClasses[] = {{1024u * 1024u * 4u, 3},
                                     {512u * 512u * 4u, 6},
-                                    {512u * 256u * 4u, 8},
+                                    {512u * 256u * 4u, 40},
                                     {256u * 256u * 4u, 64},
                                     {128u * 128u * 4u, 160},
                                     {64u * 64u * 4u, 768}};
@@ -851,6 +1175,13 @@ constexpr uint32_t kParamsBytes = DK_UNIFORM_BUF_ALIGNMENT;
 // NX-2026-11-27-AZ: operations per command list before the queue is drained: 4 MiB of command
 // memory / 2500 = 1.6 KiB per operation, several times what one draw records.
 constexpr uint32_t kMaxListOps = 2500u;
+// NX-2026-11-28-DP: operations between two early submissions (about 32 batches).
+// NX-2026-11-28-DY: 96 -> 256. Run DX: 27658 early submissions in about 4400 frames (6 per
+// frame) and 16% of the GS thread inside system calls; every submission is a call into the GPU
+// service. About 2 to 3 per frame keep the GPU working alongside.
+constexpr uint32_t kEagerOps = 256u;
+// NX-2026-11-28-DV: room per colour slot for an early read-back (128x512 pixels).
+constexpr uint32_t kPreBytes = 128u * 512u * 4u;
 constexpr uint32_t kSurfaceBytes = static_cast<uint32_t>(kDkSurface) * kDkSurface * 4u;
 
 struct TexSlot {
@@ -879,6 +1210,35 @@ struct Surface {
   Rect seeded;                  // area whose GPU copy equals SLM (or holds newer pixels inside `dirty`)
   Rect dirty;                   // area drawn on the GPU and not yet written back
   std::uint64_t dirty_stamp = 0; // NX-2026-11-27-AJ: use_clock of the last draw that added to `dirty`
+  // NX-2026-11-28-DV: early read-back (prefetch_narrow). The pixels of pre_rect as they were at
+  // dirty stamp pre_stamp are in (or on their way to) this slot's part of State::pre_mem;
+  // pre_fence signals when the copy is done. pre_base / pre_fbw name the target it was made for.
+  bool pre_valid = false;
+  std::uint64_t pre_stamp = 0;
+  std::uint32_t pre_base = 0, pre_fbw = 0;
+  Rect pre_rect;
+  DkFence pre_fence{};
+  std::uint32_t pre_serial = 0; // NX-2026-11-28-DW: State::submit_serial when the copy was recorded
+  // NX-2026-11-27-DG: page write-through. Whole GS pages (32 blocks, 64x32 pixels of a 32-bit
+  // target) that an upload replaced while this target had pixels not written back. Run DF, car
+  // select: the game loads a 64x32 texture at the first page of the 640x224 target 01e40 every
+  // frame, and a 32-block write forced a write-back of the whole target (560 KiB and a wait for
+  // the GPU, 114 times per window). Instead the page is remembered here by its first block:
+  //   newer_pending: memory holds the new data, the GPU copy does not yet. The page is copied
+  //     from memory to the GPU image at the next draw or write-back (apply_newer_pages), so the
+  //     target then holds what the console would show.
+  //   newer_synced: done; memory and the GPU copy agree on this page until a draw touches it.
+  // A read (a texture decode) that lies wholly inside such pages needs no write-back: memory is
+  // current there. `dirty` and `seeded` are left as they are.
+  // NX-2026-11-27-DH: an entry is a run of blocks that the upload wrote in full and the pixel
+  // rectangle of this target they hold, so that uploads smaller than a page count too (run DG:
+  // right after the 64x32 texture the game loads a 32x32 one, 16 blocks, at the next page, and
+  // the write-back had only moved there).
+  struct NewerRegion {
+    std::uint32_t block = 0, blocks = 0;
+    Rect r;
+  };
+  std::vector<NewerRegion> newer_pending, newer_synced;
 
   bool same_target(const memory::BufferView &v) const {
     return valid && view.basePointer == v.basePointer && view.bufferWidth == v.bufferWidth && view.psm == v.psm;
@@ -921,6 +1281,158 @@ struct Surface {
     return hwgs::BlockRangesOverlap(block, blocks, first, count);
   }
 };
+
+// NX-2026-11-27-DG: helpers of the page write-through (see Surface::newer_pending).
+extern "C" {
+// NX-2026-11-27-DM: off unless `pagewrite.on` exists. Runs DK and DL: in the race the HUD and the
+// pause menu textures turn into flat boxes with it and are right without it (owner's test with
+// `pagewrite.off`); the cause is not found. Car select was right with it but no faster.
+int gt4_page_write = 0; // 1 with `pagewrite.on` (switch/source/game_main_nx.cpp)
+}
+std::uint32_t g_page_writes = 0, g_page_reads = 0, g_page_uploads = 0;
+std::uint32_t g_exact_reads = 0; // NX-2026-11-27-DK: texture reads whose exact blocks miss the target's unflushed rows
+
+// NX-2026-11-27-DI: block order inside a GS page (hw_memory.cpp kBlockTable8x4 / kBlockTable4x8)
+// and, for a 32-bit target, the 8x8 pixel cell a block of its page holds.
+constexpr std::uint8_t kPageBlocks8x4[4][8] = {{0, 1, 4, 5, 16, 17, 20, 21},
+                                               {2, 3, 6, 7, 18, 19, 22, 23},
+                                               {8, 9, 12, 13, 24, 25, 28, 29},
+                                               {10, 11, 14, 15, 26, 27, 30, 31}};
+constexpr std::uint8_t kPageBlocks4x8[8][4] = {{0, 2, 8, 10},   {1, 3, 9, 11},   {4, 6, 12, 14},   {5, 7, 13, 15},
+                                               {16, 18, 24, 26}, {17, 19, 25, 27}, {20, 22, 28, 30}, {21, 23, 29, 31}};
+
+// The 8x8 pixel cell of 32-bit target `c` that absolute block `b` holds. False when outside.
+bool newer_cell_of_block(const Surface &c, uint32_t b, Rect &out) {
+  const uint32_t base = static_cast<uint32_t>(c.view.basePointer);
+  if (b < base || c.fbw == 0u) return false;
+  const uint32_t p = (b - base) / 32u, k = (b - base) % 32u;
+  for (int cy = 0; cy < 4; ++cy) {
+    for (int cx = 0; cx < 8; ++cx) {
+      if (kPageBlocks8x4[cy][cx] != k) continue;
+      const int x = static_cast<int>((p % c.fbw) * 64u) + cx * 8, y = static_cast<int>((p / c.fbw) * 32u) + cy * 8;
+      if (x + 7 >= kDkSurface || y + 7 >= kDkSurface) return false;
+      out = Rect{x, y, x + 7, y + 7};
+      return true;
+    }
+  }
+  return false;
+}
+
+// NX-2026-11-27-DJ: the blocks a rectangle of a buffer touches (absolute block numbers): buffer at
+// `base`, width `bw` (units of 64 pixels), format `psm`, rectangle x0, y0, w, h in that format's
+// pixels. Pages follow each other row by row, and inside a page the blocks follow the format's
+// order. False for a format or a shape not handled here, or more than `max_blocks` blocks.
+// Run DI: after the mip chain, the uploads still forcing a write-back were textures wider than one
+// page (4-bit 208x42 at 02fc0 and 208x50 at 02700, 8-bit 88x338 at 01e00).
+bool buffer_blocks_of_rect(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
+                           std::vector<std::uint32_t> &out, std::size_t max_blocks) {
+  out.clear();
+  uint32_t cw = 8u, ch = 8u, cols = 8u, rows = 4u;
+  bool tall = false;
+  switch (psm) {
+    case 0x00u:
+    case 0x01u: break;                                                  // 8x8 pixels per block, page 64x32
+    case 0x13u: cw = 16u; ch = 16u; break;                              // PSMT8: 16x16, page 128x64
+    case 0x14u: cw = 32u; ch = 16u; cols = 4u; rows = 8u; tall = true; break;  // PSMT4: 32x16, page 128x128
+    default: return false;
+  }
+  const uint32_t page_w = cols * cw;
+  const uint32_t width = std::max<uint32_t>(bw, 1u) * 64u;
+  if (width % page_w != 0u) return false;  // a buffer narrower than one page of its format
+  const uint32_t pages_per_row = width / page_w;
+  if (w == 0u || h == 0u || x0 + w > width || y0 + h > 2048u) return false;
+  const uint32_t cx0 = x0 / cw, cx1 = (x0 + w - 1u) / cw, cy0 = y0 / ch, cy1 = (y0 + h - 1u) / ch;
+  if (static_cast<std::size_t>(cx1 - cx0 + 1u) * (cy1 - cy0 + 1u) > max_blocks) return false;
+  for (uint32_t cy = cy0; cy <= cy1; ++cy) {
+    for (uint32_t cx = cx0; cx <= cx1; ++cx) {
+      const uint32_t page = (cy / rows) * pages_per_row + cx / cols;
+      const uint32_t in_page = tall ? kPageBlocks4x8[cy % rows][cx % cols] : kPageBlocks8x4[cy % rows][cx % cols];
+      const std::uint64_t block = static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(page) * 32u + in_page;
+      if (block >= 16384u) return false;
+      out.push_back(static_cast<std::uint32_t>(block));
+    }
+  }
+  return !out.empty();
+}
+
+// NX-2026-11-27-DH: the regions of target `c` that the upload being announced (gt4_gs_write_info,
+// hook range [block, block + blocks)) replaces. Returns false when the upload is of a kind not
+// handled; the caller then writes the target back.
+//   whole pages: 32-bit data, an exact block range of whole pages of the target (at most 16);
+//   NX-2026-11-27-DI, inside one page: any upload of 32-bit, 8-bit or 4-bit data that stays inside
+//     the first page of its buffer, wherever that buffer starts. Each block it touches is one
+//     8x8 pixel cell of the target. Run DH: the game keeps a texture's mip chain at the start of
+//     target 01e40 (64x32, then 32x32 at the next page, then 16x16 half a page on, and so on) and
+//     small 4-bit textures at the start of target 02fc0; each one that was not recognised wrote
+//     the whole target back. A block the upload covers only in part is taken whole: its other
+//     texels then show what memory held, not what the GPU had drawn there (at most one 8x8 cell
+//     per block, in an area the game uses for textures).
+bool newer_regions_of_write(const Surface &c, uint32_t block, uint32_t blocks, std::vector<Surface::NewerRegion> &out) {
+  const Gt4GsWriteInfo &w = gt4_gs_write_info;
+  out.clear();
+  if (!w.valid || !c.valid || c.is_depth || c.fbw == 0u || blocks == 0u) return false;
+  if (c.psm_code != hwgs::psm::kCt32 && c.psm_code != hwgs::psm::kCt24) return false;
+  if (c.fbw * 64u > static_cast<uint32_t>(kDkSurface)) return false;
+  const uint32_t base = static_cast<uint32_t>(c.view.basePointer);
+  if ((w.psm == 0x00u || w.psm == 0x01u) && w.exact_blocks == blocks && w.exact_first == block) {
+    if (block < base || ((block - base) % 32u) != 0u || (blocks % 32u) != 0u || blocks > 32u * 16u) return false;
+    for (uint32_t b = block; b < block + blocks; b += 32u) {
+      const uint32_t p = (b - base) / 32u;
+      const int x = static_cast<int>((p % c.fbw) * 64u), y = static_cast<int>((p / c.fbw) * 32u);
+      if (y + 31 >= kDkSurface) return false;
+      out.push_back(Surface::NewerRegion{b, 32u, Rect{x, y, x + 63, y + 31}});
+    }
+    return true;
+  }
+  // NX-2026-11-27-DJ: any rectangle of the upload's buffer, up to 256 blocks (was: inside the
+  // buffer's first page only).
+  static std::vector<std::uint32_t> touched;
+  if (!buffer_blocks_of_rect(w.psm, w.base, w.bw, w.x0, w.y0, w.w, w.h, touched, 256u)) return false;
+  for (const std::uint32_t b : touched) {
+    Rect cell;
+    if (!newer_cell_of_block(c, b, cell)) return false;
+    out.push_back(Surface::NewerRegion{b, 1u, cell});
+  }
+  return true;
+}
+
+// Every block of the range lies in a tracked region: memory is current there.
+bool newer_covers(const Surface &c, uint32_t block, uint32_t blocks) {
+  if ((c.newer_pending.empty() && c.newer_synced.empty()) || blocks == 0u || blocks > 1024u) return false;
+  for (uint32_t b = block; b < block + blocks; ++b) {
+    bool found = false;
+    for (const auto &e : c.newer_pending)
+      if (b >= e.block && b < e.block + e.blocks) found = true;
+    for (const auto &e : c.newer_synced)
+      if (b >= e.block && b < e.block + e.blocks) found = true;
+    if (!found) return false;
+  }
+  return true;
+}
+
+void newer_erase_overlapping(std::vector<Surface::NewerRegion> &list, uint32_t block, uint32_t blocks) {
+  list.erase(std::remove_if(list.begin(), list.end(),
+                            [&](const Surface::NewerRegion &e) { return hwgs::BlockRangesOverlap(e.block, e.blocks, block, blocks); }),
+             list.end());
+}
+
+// NX-2026-11-27-DH / DJ: the blocks a texture read touches: the texels 0..cols-1 by 0..rows-1 of the
+// texture (the part the draw can sample), as a list. False when not known that precisely.
+bool tex_read_blocks(std::uint64_t tex0, uint32_t cols, uint32_t rows, std::vector<std::uint32_t> &out) {
+  const uint32_t tw = 1u << std::min<uint32_t>(hwgs::tex0::Tw(tex0), 10u);
+  const uint32_t bw = std::max<uint32_t>(static_cast<uint32_t>(hwgs::tex0::Tbw(tex0)), (tw + 63u) / 64u);
+  return cols != 0u && rows != 0u &&
+         buffer_blocks_of_rect(hwgs::tex0::Psm(tex0), static_cast<uint32_t>(hwgs::tex0::Tbp0(tex0)), bw, 0u, 0u, std::min(cols, tw), rows,
+                               out, 512u);
+}
+
+// Every listed block lies in a tracked region of `c`: memory is current there.
+bool newer_covers_list(const Surface &c, const std::vector<std::uint32_t> &list) {
+  if ((c.newer_pending.empty() && c.newer_synced.empty()) || list.empty()) return false;
+  for (const std::uint32_t b : list)
+    if (!newer_covers(c, b, 1u)) return false;
+  return true;
+}
 
 // NX-2026-11-27-AD: SLM blocks [block, block + blocks) were rewritten by a flush of another slot.
 // Keep the seeded rows of `o` that lie wholly above or wholly below the rewritten page rows (the
@@ -976,6 +1488,44 @@ bool g_race_trace = false; // set once the 640x448 screen copy has been seen
 // is whole pages and their block range contains the block range of the dirty rows. Formats that
 // store only part of a pixel never qualify (8H / 4HL / 4HH write the top byte only; a 24-bit
 // write keeps the alpha byte and qualifies only over a 24-bit surface).
+// NX-2026-11-28-DS: an upload that replaces whole page rows at the top or at the bottom of a
+// target's unflushed rows. Those rows need no write-back (memory gets the upload), and the rest
+// stays unflushed on the GPU. Until now any such upload wrote the whole target back first.
+// Run DR, race: the game draws a 64x64 effect map at 03e00 (FBW 1), uses it, and then uploads
+// HUD texture data over its first 32 rows, in every frame.
+// The rows are taken from the upload's exact block range (the blocks it replaces entirely), and
+// only for formats that replace every bit of a block. Returns true when `dirty` was cut.
+bool write_trims_dirty(Surface &c) {
+  const Gt4GsWriteInfo &w = gt4_gs_write_info;
+  // NX-2026-11-28-DT: run DS cut rows only 74 times in a whole session: an upload arrives in
+  // pieces of a few rows, and a piece that is not whole pages has no exact range. The range of
+  // the rows still to come of the same transfer (ahead_*, build DF) is whole pages; it is used
+  // when it is larger.
+  const bool ahead = w.valid && w.ahead_blocks > w.exact_blocks;
+  const unsigned range_first = ahead ? w.ahead_first : w.exact_first, range_blocks = ahead ? w.ahead_blocks : w.exact_blocks;
+  if (!w.valid || range_blocks == 0u || c.dirty.empty() || c.is_depth || !c.valid) return false;
+  if (!(w.psm == 0x00u || w.psm == 0x02u || w.psm == 0x0Au || w.psm == 0x13u || w.psm == 0x14u)) return false;
+  const std::uint64_t base = c.view.basePointer;
+  const std::uint64_t row_blocks = static_cast<std::uint64_t>(std::max<uint32_t>(c.fbw, 1u)) * 32u;
+  const std::uint64_t rpp = c.rows_per_page();
+  const std::uint64_t wb = range_first, we = wb + range_blocks;
+  if (we <= base || rpp == 0u) return false;
+  const std::uint64_t first_row = wb > base ? (wb - base + row_blocks - 1u) / row_blocks : 0u; // first page row covered whole
+  const std::uint64_t end_row = (we - base) / row_blocks;                                      // one past the last
+  if (end_row <= first_row || end_row > 4096u) return false;
+  const int ya = static_cast<int>(first_row * rpp), yb = static_cast<int>(end_row * rpp) - 1;
+  if (ya <= c.dirty.y0 && yb >= c.dirty.y0) {
+    if (yb >= c.dirty.y1) c.dirty = {};
+    else c.dirty.y0 = yb + 1;
+    return true;
+  }
+  if (yb >= c.dirty.y1 && ya <= c.dirty.y1) {
+    c.dirty.y1 = ya - 1;
+    return true;
+  }
+  return false;
+}
+
 bool write_covers_dirty(const Surface &c) {
   const Gt4GsWriteInfo &w = gt4_gs_write_info;
   if (!w.valid || c.dirty.empty()) return false;
@@ -993,6 +1543,46 @@ bool write_covers_dirty(const Surface &c) {
            static_cast<std::uint64_t>(first) + count <= static_cast<std::uint64_t>(w.exact_first) + w.exact_blocks;
   }
   return false;
+}
+
+// NX-2026-11-27-DA: a large upload that replaces most of what a render target has not written
+// back yet. Run CY / CZ, car select: every frame the game loads two raw blocks of 516 KiB (64
+// pixels wide, 2016 rows, so page after page of memory) at 01e40 and 02620 / 02660, over the
+// 640x224 targets 01e40 and 02700 it drew into later in the previous frame: the memory is used
+// for textures first and as a render target afterwards, each frame. The upload covers 2016 and
+// about 1800 of the 2240 blocks of those targets; the rule above wants all of them, so each
+// upload forced a write-back of 560 KiB with a wait for the GPU (about 3 ms), 230 of the 616
+// write-backs of a window. What the GPU drew there is gone with the upload on the console too,
+// except for the tail the upload does not reach; that tail is not written back any more and
+// memory keeps what it had there before. `bigdrop.off` next to the program restores the
+// write-back. Conditions: an exact block range of at least 512 blocks (128 KiB) that holds at
+// least three quarters of the target's unflushed blocks.
+extern "C" {
+int gt4_big_write_drop = 1;
+}
+std::uint32_t g_big_write_drops = 0;
+
+bool write_covers_most(const Surface &c, uint32_t block, uint32_t blocks) {
+  const Gt4GsWriteInfo &w = gt4_gs_write_info;
+  if (!gt4_big_write_drop || !w.valid || w.exact_blocks == 0u || c.dirty.empty()) return false;
+  // NX-2026-11-27-DF: a transfer that arrives in pieces is judged by all the rows it still has
+  // to deliver. Run DA: the block at 01e40 is also loaded a second time each frame, one page (64
+  // by 32 pixels, 32 blocks) per piece; the first piece was far below the 512 blocks asked for
+  // here and forced the write-back this rule exists to avoid (114 per window). The pieces that
+  // follow find nothing left to write back. Should such a transfer stop half way, the rows it
+  // did not reach keep what memory held before, not what the GPU had drawn.
+  if (w.ahead_blocks > blocks) {
+    block = w.ahead_first;
+    blocks = w.ahead_blocks;
+  }
+  if (blocks < 512u) return false;
+  uint32_t first = 0, count = 0;
+  c.row_range(c.dirty.y0, c.dirty.y1, first, count);
+  if (count == 0u) return false;
+  const std::uint64_t lo = std::max<std::uint64_t>(first, block);
+  const std::uint64_t hi = std::min<std::uint64_t>(static_cast<std::uint64_t>(first) + count, static_cast<std::uint64_t>(block) + blocks);
+  if (hi <= lo) return false;
+  return (hi - lo) * 4u >= static_cast<std::uint64_t>(count) * 3u;
 }
 
 void trim_seeded_impl(Surface &o, uint32_t block, uint32_t blocks);
@@ -1063,6 +1653,10 @@ struct WritebackDk::State {
   DkMemBlock rb_mem = nullptr;
   std::uint8_t *rb_cpu = nullptr;
   void *owned_rb = nullptr;
+  // NX-2026-11-28-DV: early read-back copies, kPreBytes per colour slot.
+  DkMemBlock pre_mem = nullptr;
+  std::uint8_t *pre_cpu = nullptr;
+  void *owned_pre = nullptr;
   DkMemBlock desc_mem = nullptr;
   DkMemBlock tex_mem = nullptr;
   DkMemBlock ubo_mem = nullptr;
@@ -1070,6 +1664,7 @@ struct WritebackDk::State {
   DkShader fshader{};
   Surface colour[kColourSlots];
   int colour_active = 0; // slot bound for draws
+  bool newer_pending_any = false; // NX-2026-11-27-DG: some Surface::newer_pending is not empty
   // NX-2026-11-27-AM: the two most recent display targets (base block, FBW). Their slots are not
   // chosen as eviction victims while another slot can be taken. The race uses more than 12 render
   // targets per frame; plain LRU evicted the display buffer every frame, so each present missed
@@ -1174,9 +1769,32 @@ struct WritebackDk::State {
   // draw_batch now drains the queue when a list reaches kMaxListOps.
   uint32_t list_ops = 0;
   uint32_t max_list_ops = 0;
+  // NX-2026-11-28-DP: list_ops at the last early submission (draw_batch).
+  uint32_t eager_mark = 0;
+  // NX-2026-11-28-DW: counts submitted lists. An early read-back remembers the value at which
+  // it was recorded; while it is unchanged the copy is still in the open list.
+  uint32_t submit_serial = 0;
   void begin_recording() {
     if (!recording) {
+      // NX-2026-11-28-DP: the GPU works while the frame is recorded. Until this build a
+      // submitted list forced a wait for the whole queue before the next command could be
+      // recorded (the command memory was rewound for every list), so lists were submitted only
+      // when the GS thread had to wait anyway: the GPU stood idle while a frame was recorded and
+      // the GS thread stood idle while the GPU drew it. Run DO, race: 22 ms of every frame in
+      // write-back waits of about 8 ms each, plus 5 ms in the wait below.
+      // Now a list is submitted every kEagerOps operations (draw_batch) and recording goes on
+      // behind it in the same command memory, which is not rewound while anything may still read
+      // it. list_ops therefore counts operations since the last rewind, not per list; at
+      // kMaxListOps the queue is drained and the memory rewound as before. Everything else the
+      // CPU writes for the GPU (vertices, stage, texture slots) was already append-only between
+      // two waits, and is still reclaimed only by a wait.
+      if (gt4_gpu_eager && in_flight && list_ops < kMaxListOps) {
+        recording = true;
+        descriptors_bound = false;
+        return;
+      }
       list_ops = 0;
+      eager_mark = 0;
       // dkCmdBufClear rewinds the command memory, which a running list may still be reading.
       if (in_flight) {
         // NX-2026-11-27-AV: this wait was in no counter. Timed and counted as `idle_waits`.
@@ -1201,6 +1819,8 @@ struct WritebackDk::State {
         return;
       }
       dkQueueSubmitCommands(queue, list);
+      if (gt4_gpu_eager) dkQueueFlush(queue); // NX-2026-11-28-DP: start it now, not at the next wait
+      ++submit_serial; // NX-2026-11-28-DW
       in_flight = true;
       ++stats.submissions;
     }
@@ -1213,7 +1833,29 @@ struct WritebackDk::State {
     ++stats.waits;
     ProfScope prof_wait(g_prof.wait);
     submit(stats);
-    dkQueueWaitIdle(queue);
+    // NX-2026-11-27-DB: wait by polling. Run DA, car select: 745 waits per 60 frames at 2.3 ms
+    // each (about 30 ms of every frame) while the GPU itself is about a quarter busy, so most of
+    // a wait looks like the time it takes to be woken, not GPU work. The fence is asked without
+    // blocking until it has passed, for at most 4 ms; then the blocking wait takes over. The GS
+    // thread has a core of its own. `gpuspin.off` next to the program keeps the blocking wait.
+    // The time line counts the waits that ended while polling and their total time.
+    if (gt4_gpu_spin) {
+      DkFence fence;
+      dkQueueSignalFence(queue, &fence, true);
+      const std::uint64_t t0 = armGetSystemTick();
+      const std::uint64_t limit = armNsToTicks(4'000'000ull);
+      bool done = false;
+      while (!done && armGetSystemTick() - t0 <= limit) done = dkFenceWait(&fence, 0) == DkResult_Success;
+      if (done) {
+        ++g_spin_done;
+        g_spin_ticks += armGetSystemTick() - t0;
+      } else {
+        ++g_spin_late;
+        dkFenceWait(&fence, -1);
+      }
+    } else {
+      dkQueueWaitIdle(queue);
+    }
     in_flight = false;
     if (!gpu_error && dkQueueIsInErrorState(queue)) {
       gpu_error = true;
@@ -1234,8 +1876,120 @@ using State = WritebackDk::State;
 // staging buffer can stay a single 1024x1024 RGBA/float page (~4 MiB) instead of two.
 // NX-2026-11-13-J: kColourBit walks both colour slots (active + parked).
 // NX-2026-11-13-K: depth is GPU-local only — never CopyImageToBuffer ZF32 (A crash class).
+bool fast_read32(const memory::LocalMemory &local, uint32_t base, uint32_t fbw, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
+                 std::uint32_t *out);
+
+// NX-2026-11-27-DG: copies the pending pages (see Surface::newer_pending) from memory to their
+// GPU images. No wait: the copies are queued like a seed (cover_surface).
+void apply_newer_pages(State &s, DkGpuStats &stats, const memory::LocalMemory &local) {
+  if (!s.newer_pending_any) return;
+  s.newer_pending_any = false;
+  for (int i = 0; i < kColourSlots; ++i) {
+    Surface &c = s.colour[i];
+    if (c.newer_pending.empty()) continue;
+    if (!c.valid || c.is_depth || c.fbw == 0u) {
+      c.newer_pending.clear();
+      continue;
+    }
+    s.begin_recording();
+    DkImageView view;
+    dkImageViewDefaults(&view, &c.image);
+    const bool ct24 = c.psm_code == hwgs::psm::kCt24;
+    for (const Surface::NewerRegion &e : c.newer_pending) {
+      const Rect r = e.r;
+      if (r.empty() || r.x0 < 0 || r.y0 < 0 || r.x1 >= kDkSurface || r.y1 >= kDkSurface) continue;
+      const uint32_t rw = static_cast<uint32_t>(r.x1 - r.x0 + 1), rh = static_cast<uint32_t>(r.y1 - r.y0 + 1);
+      if (rw > 64u || rh > 32u) continue;
+      const uint32_t bytes = rw * rh * 4u;
+      if (s.stage_used + bytes > kSurfaceBytes) {
+        s.submit_and_wait(stats);
+        s.begin_recording();
+      }
+      std::uint32_t words[64 * 32];
+      if (!fast_read32(local, static_cast<uint32_t>(c.view.basePointer), c.fbw, static_cast<uint32_t>(r.x0),
+                       static_cast<uint32_t>(r.y0), rw, rh, words))
+        local.readRect(c.view, static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), rw, rh, words);
+      if (ct24)
+        for (std::size_t n = 0; n < static_cast<std::size_t>(rw) * rh; ++n) words[n] &= 0x00FFFFFFu;
+      std::memcpy(s.stage_cpu + s.stage_used, words, bytes);
+      DkCopyBuf src{dkMemBlockGetGpuAddr(s.stage_mem) + s.stage_used, 0, 0};
+      DkImageRect dst{static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), 0, rw, rh, 1};
+      dkCmdBufCopyBufferToImage(s.cmdbuf, &src, &view, &dst, 0);
+      s.stage_used += (bytes + 255u) & ~255u;
+      s.list_ops += 1u;
+      stats.upload_bytes += bytes;
+      ++g_page_uploads;
+      newer_erase_overlapping(c.newer_synced, e.block, e.blocks);
+      c.newer_synced.push_back(e);
+    }
+    c.newer_pending.clear();
+    s.barrier();
+  }
+}
+
+// NX-2026-11-28-DV: early read-back. Run DU, race: one or two write-backs per frame are left,
+// all of 64-pixel-wide effect maps the game draws early in a frame and then loads small textures
+// into (a 32x16 upload into the middle of the map at 03e00, for one). A write-back copies the
+// pixels to a buffer and waits until the GPU has done it, and the GPU does it only after
+// everything queued before: 2 to 9 ms each time.
+// When the game leaves such a target for another one, the copy is queued right then, with a
+// fence behind it, and the list is submitted. A later write-back of the same pixels (same dirty
+// stamp, rectangle inside the copied one) waits for that fence only, which the GPU has usually
+// passed long before, and takes the pixels from this slot's part of pre_mem. Anything else (the
+// target was drawn again, the copy does not cover the rectangle) goes the old way.
+void prefetch_narrow(State &s, DkGpuStats &stats, Surface &c) {
+  if (!gt4_rb_early || !gt4_gpu_eager || !s.pre_mem || s.gpu_error) return;
+  if (!c.valid || c.is_depth || c.fbw == 0u || c.fbw > 2u || c.dirty.empty()) return;
+  const Rect r = intersect(c.dirty, Rect{0, 0, kDkSurface - 1, kDkSurface - 1});
+  if (r.empty()) return;
+  if (c.pre_valid && c.pre_stamp == c.dirty_stamp && c.pre_base == static_cast<std::uint32_t>(c.view.basePointer) &&
+      c.pre_fbw == c.fbw && c.pre_rect.contains(r))
+    return;
+  const uint32_t rw = static_cast<uint32_t>(r.x1 - r.x0 + 1), rh = static_cast<uint32_t>(r.y1 - r.y0 + 1);
+  if (static_cast<std::uint64_t>(rw) * rh * 4u > kPreBytes) return;
+  const uint32_t slot = static_cast<uint32_t>(&c - &s.colour[0]);
+  if (slot >= static_cast<uint32_t>(kColourSlots)) return;
+  s.begin_recording();
+  s.barrier();
+  DkImageView view;
+  dkImageViewDefaults(&view, &c.image);
+  DkImageRect rect{static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), 0, rw, rh, 1};
+  DkCopyBuf dst{dkMemBlockGetGpuAddr(s.pre_mem) + static_cast<DkGpuAddr>(slot) * kPreBytes, 0, 0};
+  dkCmdBufCopyImageToBuffer(s.cmdbuf, &view, &rect, &dst, 0);
+  s.barrier();
+  dkCmdBufSignalFence(s.cmdbuf, &c.pre_fence, true);
+  s.list_ops += 3u;
+  // NX-2026-11-28-DW: no submission of its own. Run DV: 22864 copies in 4678 frames, five
+  // submissions per frame on top of the early ones, and 13% of the GS thread inside system
+  // calls. The copy leaves with the next early submission; a write-back that comes before that
+  // submits the list itself (flush_surfaces).
+  c.pre_serial = s.submit_serial;
+  c.pre_valid = true;
+  // NX-2026-11-28-DZ: with early submissions 256 operations apart (build DY) a write-back often
+  // found its copy still in the open list, behind up to 256 operations: run DY waited 228 to
+  // 385 ms per 60 frames for the GPU, run DX 25 to 105. The list leaves here when it holds more
+  // than 64 operations.
+  if (s.list_ops - s.eager_mark >= 64u) {
+    s.eager_mark = s.list_ops;
+    s.submit(stats);
+    if (s.gpu_error) c.pre_valid = false;
+  }
+  c.pre_stamp = c.dirty_stamp;
+  c.pre_base = static_cast<std::uint32_t>(c.view.basePointer);
+  c.pre_fbw = c.fbw;
+  c.pre_rect = r;
+  ++gt4_rb_early_copies;
+}
+
 bool flush_surfaces(State &s, DkGpuStats &stats, memory::LocalMemory &local, unsigned mask, std::string &error) {
   ProfScope prof_flush(g_prof.flush);
+  // NX-2026-11-27-DL: the pending regions are NOT copied to the GPU here (build DG did). A
+  // write-back can run inside the very hook call that announced the upload, for another target
+  // sharing the memory, and the upload's data is not in memory yet at that point: the copy took
+  // the old bytes, called the region done, and a later write-back of this target put those old
+  // bytes over the texture (run DK, race: HUD textures turned into flat boxes). The copy now
+  // happens only at the start of a draw, which is always a later GS command. A write-back of a
+  // target that still has pending regions keeps memory as it is under them (below).
   Surface *list[kColourSlots + 1] = {};
   int n = 0;
   // NX-2026-11-27-Z: kSlotBit(i) selects one colour slot (retarget eviction flushes only the
@@ -1277,6 +2031,7 @@ bool flush_surfaces(State &s, DkGpuStats &stats, memory::LocalMemory &local, uns
     if (!list[i] || !list[i]->valid || list[i]->dirty.empty()) continue;
     Rect r = intersect(list[i]->dirty, Rect{0, 0, kDkSurface - 1, kDkSurface - 1});
     list[i]->dirty = {};
+    list[i]->newer_synced.clear(); // NX-2026-11-27-DG: nothing unflushed is left to protect
     if (r.empty()) continue;
     Surface &surf = *list[i];
     // Depth stays on the GPU for occlusion; SyncForDisplay / Backend::flush may request the
@@ -1284,18 +2039,46 @@ bool flush_surfaces(State &s, DkGpuStats &stats, memory::LocalMemory &local, uns
     if (surf.is_depth) continue;
     any = true;
     const uint32_t rw = static_cast<uint32_t>(r.x1 - r.x0 + 1), rh = static_cast<uint32_t>(r.y1 - r.y0 + 1);
-    s.begin_recording();
-    s.barrier();
-    DkImageView view;
-    dkImageViewDefaults(&view, &surf.image);
-    DkImageRect rect{static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), 0, rw, rh, 1};
-    DkCopyBuf dst{dkMemBlockGetGpuAddr(s.rb_mem), 0, 0};
-    dkCmdBufCopyImageToBuffer(s.cmdbuf, &view, &rect, &dst, 0);
-    s.submit_and_wait(stats);
-    // NX-2026-11-27-AH: drop the CPU cache lines of the range the GPU just wrote.
-    dkMemBlockFlushCpuCache(s.rb_mem, 0, (rw * rh * 4u + 0xFFFu) & ~0xFFFu);
+    // NX-2026-11-28-DV: the pixels may already be on their way (prefetch_narrow).
+    const std::uint32_t *words = nullptr;
+    static std::vector<std::uint32_t> pre_words;
+    const std::ptrdiff_t surf_slot = &surf - &s.colour[0];
+    const bool pre_hit = gt4_rb_early && s.pre_cpu && surf_slot >= 0 && surf_slot < kColourSlots && surf.pre_valid &&
+                         surf.pre_stamp == surf.dirty_stamp && surf.pre_base == static_cast<std::uint32_t>(surf.view.basePointer) &&
+                         surf.pre_fbw == surf.fbw && surf.pre_rect.contains(r);
+    if (surf_slot >= 0 && surf_slot < kColourSlots && surf.pre_valid && !pre_hit) ++gt4_rb_early_misses;
+    surf.pre_valid = false;
+    if (pre_hit) {
+      if (surf.pre_serial == s.submit_serial) s.submit(stats); // NX-2026-11-28-DW: the copy is still in the open list
+      {
+        ProfScope prof_wait(g_prof.wait);
+        dkFenceWait(&surf.pre_fence, -1);
+      }
+      const uint32_t pw = static_cast<uint32_t>(surf.pre_rect.x1 - surf.pre_rect.x0 + 1);
+      const uint32_t ph = static_cast<uint32_t>(surf.pre_rect.y1 - surf.pre_rect.y0 + 1);
+      const std::uint32_t at = static_cast<std::uint32_t>(surf_slot) * kPreBytes; // a multiple of 4 KiB
+      dkMemBlockFlushCpuCache(s.pre_mem, at, (pw * ph * 4u + 0xFFFu) & ~0xFFFu);
+      const std::uint32_t *src = reinterpret_cast<const std::uint32_t *>(s.pre_cpu + at);
+      pre_words.resize(static_cast<std::size_t>(rw) * rh);
+      const uint32_t ox = static_cast<uint32_t>(r.x0 - surf.pre_rect.x0), oy = static_cast<uint32_t>(r.y0 - surf.pre_rect.y0);
+      for (uint32_t y = 0; y < rh; ++y)
+        std::memcpy(pre_words.data() + static_cast<std::size_t>(y) * rw, src + static_cast<std::size_t>(y + oy) * pw + ox, rw * 4u);
+      words = pre_words.data();
+      ++gt4_rb_early_hits;
+    } else {
+      s.begin_recording();
+      s.barrier();
+      DkImageView view;
+      dkImageViewDefaults(&view, &surf.image);
+      DkImageRect rect{static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), 0, rw, rh, 1};
+      DkCopyBuf dst{dkMemBlockGetGpuAddr(s.rb_mem), 0, 0};
+      dkCmdBufCopyImageToBuffer(s.cmdbuf, &view, &rect, &dst, 0);
+      s.submit_and_wait(stats);
+      // NX-2026-11-27-AH: drop the CPU cache lines of the range the GPU just wrote.
+      dkMemBlockFlushCpuCache(s.rb_mem, 0, (rw * rh * 4u + 0xFFFu) & ~0xFFFu);
+      words = reinterpret_cast<const std::uint32_t *>(s.rb_cpu);
+    }
     ProfScope prof_rb(g_prof.rb_copy);
-    const std::uint32_t *words = reinterpret_cast<const std::uint32_t *>(s.rb_cpu);
     static std::vector<std::uint32_t> ct16_words; // the readback block is never written by the CPU
     if (surf.psm_code == hwgs::psm::kCt16 || surf.psm_code == hwgs::psm::kCt16S) {
       // GPU colour target is RGBA8 (R in low byte). CT16/CT16S SLM needs packed 16-bit stored words.
@@ -1307,11 +2090,29 @@ bool flush_surfaces(State &s, DkGpuStats &stats, memory::LocalMemory &local, uns
       }
       words = ct16_words.data();
     }
+    // NX-2026-11-27-DL: blocks an upload replaced and the GPU copy does not hold yet: memory is
+    // newer there (or about to be), so the write-back must not change it. Saved and put back.
+    static std::vector<std::uint8_t> newer_saved;
+    newer_saved.clear();
+    for (const Surface::NewerRegion &e : surf.newer_pending) {
+      if (static_cast<std::uint64_t>(e.block) + e.blocks > 16384u) continue;
+      const std::uint8_t *from = local.bytes().data() + static_cast<std::size_t>(e.block) * 256u;
+      newer_saved.insert(newer_saved.end(), from, from + static_cast<std::size_t>(e.blocks) * 256u);
+    }
     {
       const bool f32 = surf.psm_code == hwgs::psm::kCt32, f24 = surf.psm_code == hwgs::psm::kCt24;
       if (!((f32 || f24) && fast_write32(local, static_cast<uint32_t>(surf.view.basePointer), surf.fbw,
                                          static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), rw, rh, words, f24)))
         local.writeRect(surf.view, static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), rw, rh, words);
+    }
+    {
+      std::size_t at = 0;
+      for (const Surface::NewerRegion &e : surf.newer_pending) {
+        if (static_cast<std::uint64_t>(e.block) + e.blocks > 16384u) continue;
+        std::memcpy(local.bytes().data() + static_cast<std::size_t>(e.block) * 256u, newer_saved.data() + at,
+                    static_cast<std::size_t>(e.blocks) * 256u);
+        at += static_cast<std::size_t>(e.blocks) * 256u;
+      }
     }
     // NX-2026-11-27-R: SLM under the other colour slot changed; its GPU copy is stale.
     if (!surf.is_depth) {
@@ -1327,10 +2128,17 @@ bool flush_surfaces(State &s, DkGpuStats &stats, memory::LocalMemory &local, uns
           trim_seeded(o, wb, wblocks);
           g_trim_from = 0;
         }
+        // NX-2026-11-27-DG: memory under these pages was just rewritten by another target.
+        if (!o.newer_synced.empty()) newer_erase_overlapping(o.newer_synced, wb, wblocks);
       }
     }
     stats.readback_bytes += static_cast<std::uint64_t>(rw) * rh * 4u;
     ++stats.flushes;
+    // NX-2026-11-28-DR
+    if (gt4_tr_on && surf.fbw <= 2u && gt4_tr_state == 0 && ++gt4_tr_narrow == 400u) gt4_tr_state = 1;
+    if (gt4_tr_state == 2)
+      std::fprintf(stderr, "[tr] write-back slot %05x/%u/%02x rect %d,%d-%d,%d\n", static_cast<unsigned>(surf.view.basePointer),
+                   surf.fbw, surf.psm_code, r.x0, r.y0, r.x1, r.y1);
   }
   if (!any) s.submit(stats);
   (void)error;
@@ -1675,7 +2483,7 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.colour_active = 0;
   std::fprintf(stderr, "[hw-dk] init: colour×%d and depth surfaces created\n", kColourSlots);
   // NX-2026-11-27-AR: says which build wrote a log (run AQ's log could not be told from AP's).
-  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-11-27-CB)\n");
+  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-11-28-EA)\n");
   for (auto &d : s.depth_slots) d.is_depth = true;
 
   const uint32_t tex_bytes = tex_class_mem(kTexClassCount) + 0x1000u; // last page: the white texel
@@ -1731,6 +2539,14 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
     return false;
   }
   s.rb_cpu = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(s.rb_mem));
+  // NX-2026-11-28-DV: without this block the early read-back is simply not used.
+  {
+    std::string pre_error;
+    s.pre_mem = create_memblock(s.device, kPreBytes * static_cast<uint32_t>(kColourSlots),
+                                DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached, &s.owned_pre, pre_error, "early readback");
+    s.pre_cpu = s.pre_mem ? static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(s.pre_mem)) : nullptr;
+    if (!s.pre_mem) std::fprintf(stderr, "[hw-dk] early read-back off: %s\n", pre_error.c_str());
+  }
 
   s.ubo_mem = create_memblock(s.device, kParamsBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
                               &s.owned_ubo, error, "ubo");
@@ -1805,6 +2621,8 @@ void WritebackDk::shutdown() {
   State &s = *state_;
   if (s.queue) dkQueueWaitIdle(s.queue);
   if (s.cmdbuf) dkCmdBufDestroy(s.cmdbuf);
+  if (s.pre_mem) dkMemBlockDestroy(s.pre_mem); // NX-2026-11-28-DV
+  s.pre_mem = nullptr;
   for (DkMemBlock m : {s.cmd_mem, s.desc_mem, s.ubo_mem, s.stage_mem, s.rb_mem, s.data_mem, s.tex_mem,
                        s.code_mem}) {
     if (m) dkMemBlockDestroy(m);
@@ -2026,6 +2844,27 @@ void WritebackDk::report(std::FILE *out) const {
                static_cast<double>(gt4_gs_upload_ns - g_upload_prev[0]) / 1e6,
                static_cast<double>(gt4_gs_upload_bytes - g_upload_prev[1]) / 1048576.0, gt4_gs_uploads - g_upload_prev[2],
                g_write_drops, g_superseded);
+  std::fprintf(out, "[hw-dk] big_write_drops=%u /60f\n", g_big_write_drops); // NX-2026-11-27-DA
+  // NX-2026-11-27-DG
+  std::fprintf(out,
+               "[hw-dk] page write-through /60f: writes=%u reads_without_flush=%u pages_uploaded=%u enabled=%d | "
+               "reads_missing_target=%u\n",
+               g_page_writes, g_page_reads, g_page_uploads, gt4_page_write, g_exact_reads);
+  g_page_writes = g_page_reads = g_page_uploads = 0;
+  g_exact_reads = 0;
+  // NX-2026-11-27-DK: write-backs made so that one target can be seeded from memory another
+  // target has drawn into: key is the target being seeded, the number after + the base of the
+  // (first) target written back for it.
+  hist_print(out, "coherence causes (seeded base/fbw/psm+written-back base:count)", g_coh_hist);
+#if defined(__SWITCH__)
+  // NX-2026-11-27-DB
+  std::fprintf(out, "[hw-dk] gpu waits by polling /60f: done=%u (%.3f ms each) late=%u (over 4 ms, blocking wait) enabled=%d\n",
+               g_spin_done, g_spin_done ? static_cast<double>(armTicksToNs(g_spin_ticks)) / 1e6 / g_spin_done : 0.0, g_spin_late,
+               gt4_gpu_spin);
+#endif
+  g_spin_done = g_spin_late = 0;
+  g_spin_ticks = 0;
+  g_big_write_drops = 0;
   g_write_drops = 0;
   g_superseded = 0;
   g_upload_prev[0] = gt4_gs_upload_ns;
@@ -2055,6 +2894,18 @@ void WritebackDk::report(std::FILE *out) const {
   std::fprintf(out, "[hw-dk] tex slots re-used /60f by class 4M/1M/512K/256K/64K/16K: %u %u %u %u %u %u | max ops in one command list=%u (limit %u)\n",
                g_tex_evict[0], g_tex_evict[1], g_tex_evict[2], g_tex_evict[3], g_tex_evict[4], g_tex_evict[5],
                state_ ? state_->max_list_ops : 0u, kMaxListOps);
+  // NX-2026-11-28-DP
+  std::fprintf(out, "[hw-dk] early list submissions: on=%d total=%llu\n", gt4_gpu_eager, gt4_gpu_eager_submits);
+  // NX-2026-11-28-DS
+  std::fprintf(out, "[hw-dk] unflushed rows cut by uploads: on=%d total=%llu, of those still written back=%llu\n", gt4_dirty_trim,
+               gt4_dirty_trims, gt4_dirty_trim_flushes);
+  // NX-2026-11-28-DV: copies queued when a narrow target was left; write-backs served from one
+  // (hits); write-backs that had a copy which no longer matched (misses). Totals.
+  std::fprintf(out, "[hw-dk] early read-back: on=%d copies=%llu hits=%llu misses=%llu\n", gt4_rb_early, gt4_rb_early_copies,
+               gt4_rb_early_hits, gt4_rb_early_misses);
+  // NX-2026-11-28-DX: totals since start.
+  std::fprintf(out, "[hw-dk] uploaded pixels by format: 32-bit=%llu 8-bit=%llu 4-bit=%llu\n", gt4_upload_pixels[0],
+               gt4_upload_pixels[1], gt4_upload_pixels[2]);
   if (state_) state_->max_list_ops = 0;
   for (auto &e : g_tex_evict) e = 0;
   last_report_ = cur;
@@ -2064,7 +2915,11 @@ void WritebackDk::report(std::FILE *out) const {
 void WritebackDk::memory_written() {
 #if defined(__SWITCH__)
   if (!state_) return;
-  for (int i = 0; i < kColourSlots; ++i) state_->colour[i].seeded = {};
+  for (int i = 0; i < kColourSlots; ++i) {
+    state_->colour[i].seeded = {};
+    state_->colour[i].newer_pending.clear(); // NX-2026-11-27-DG
+    state_->colour[i].newer_synced.clear();
+  }
   for (auto &d : state_->depth_slots) d.seeded = {};
   invalidate_textures();
 #endif
@@ -2108,13 +2963,19 @@ void WritebackDk::before_memory_access(memory::LocalMemory &local, std::uint32_t
   State &s = *state_;
   ProfScope prof_hook(g_prof.hook);
   ++g_prof.hooks;
+  // NX-2026-11-28-DR
+  if (gt4_tr_state == 2 && block + blocks > 0x3700u && gt4_tr_lines < 4000u) {
+    ++gt4_tr_lines;
+    std::fprintf(stderr, "[tr] %s block %05x +%u\n", write ? "write" : "read", block, blocks);
+  }
   // NX-2026-11-27-BD: a read only needs GPU pixels written back; with no dirty rows under the
   // range there is nothing to do. Run BC: about 1800 reads per frame in the race.
   if (!write) {
     bool any_dirty = false;
     for (int i = 0; i < kColourSlots && !any_dirty; ++i) {
       const Surface &c = s.colour[i];
-      any_dirty = c.valid && !c.dirty.empty() && c.dirty_overlaps(block, blocks);
+      any_dirty = c.valid && !c.dirty.empty() && c.dirty_overlaps(block, blocks) &&
+                  !newer_covers(c, block, blocks); // NX-2026-11-27-DG: memory is current in those pages
     }
     if (!any_dirty) {
       ++g_prof.hook_skips;
@@ -2142,13 +3003,61 @@ void WritebackDk::before_memory_access(memory::LocalMemory &local, std::uint32_t
   // untouched part of the surface.
   // NX-2026-11-27-AA: write back only the slots whose dirty rows the access touches (was: all).
   unsigned dirty_mask = 0;
+  unsigned lazy_mask = 0; // NX-2026-11-27-DG: slots handled by the page write-through
   for (int i = 0; i < kColourSlots; ++i) {
     if (!s.colour[i].dirty_overlaps(block, blocks)) continue;
+    {
+      // NX-2026-11-27-DG: see Surface::newer_pending.
+      Surface &c = s.colour[i];
+      const Gt4GsWriteInfo &wi = gt4_gs_write_info;
+      if (!write && newer_covers(c, block, blocks)) {
+        ++g_page_reads;
+        lazy_mask |= kSlotBit(i);
+        continue;
+      }
+      static std::vector<Surface::NewerRegion> regions;
+      (void)wi;
+      if (write && gt4_page_write && !write_covers_dirty(c) && newer_regions_of_write(c, block, blocks, regions)) {
+        for (const Surface::NewerRegion &e : regions) {
+          newer_erase_overlapping(c.newer_synced, e.block, e.blocks);
+          newer_erase_overlapping(c.newer_pending, e.block, e.blocks);
+          c.newer_pending.push_back(e);
+        }
+        s.newer_pending_any = true;
+        static unsigned said = 0;
+        if (said++ < 6)
+          std::fprintf(stderr, "[hw-dk] page write-through: write %05x+%u over slot %05x/%u/%02x dirty (%d,%d)-(%d,%d): no write-back\n",
+                       block, blocks, static_cast<unsigned>(c.view.basePointer), c.fbw, c.psm_code, c.dirty.x0, c.dirty.y0,
+                       c.dirty.x1, c.dirty.y1);
+        ++g_page_writes;
+        lazy_mask |= kSlotBit(i);
+        continue;
+      }
+    }
     // NX-2026-11-27-BE: the write replaces all of it: nothing to write back.
     if (write && write_covers_dirty(s.colour[i])) {
       s.colour[i].dirty = {};
       ++g_write_drops;
       continue;
+    }
+    // NX-2026-11-27-DA: or nearly all of it (see write_covers_most).
+    if (write && write_covers_most(s.colour[i], block, blocks)) {
+      static unsigned said = 0;
+      if (said++ < 6) {
+        const Surface &c = s.colour[i];
+        std::fprintf(stderr, "[hw-dk] big-write drop: write %05x+%u over slot %05x/%u/%02x dirty (%d,%d)-(%d,%d): no write-back\n",
+                     block, blocks, static_cast<unsigned>(c.view.basePointer), c.fbw, c.psm_code, c.dirty.x0, c.dirty.y0,
+                     c.dirty.x1, c.dirty.y1);
+      }
+      s.colour[i].dirty = {};
+      ++g_big_write_drops;
+      continue;
+    }
+    // NX-2026-11-28-DS: the upload replaces whole page rows at an end of the unflushed rows.
+    if (write && gt4_dirty_trim && write_trims_dirty(s.colour[i])) {
+      ++gt4_dirty_trims;
+      if (!s.colour[i].dirty_overlaps(block, blocks)) continue;
+      ++gt4_dirty_trim_flushes; // the rest is still touched: written back as before, but less of it
     }
     dirty_mask |= kSlotBit(i);
   }
@@ -2194,6 +3103,7 @@ void WritebackDk::before_memory_access(memory::LocalMemory &local, std::uint32_t
   bool hit_colour = false;
   for (int i = 0; i < kColourSlots; ++i) {
     if (s.colour[i].overlaps(block, blocks)) hit_colour = true;
+    if (lazy_mask & kSlotBit(i)) continue; // NX-2026-11-27-DG: its unflushed pixels stay
     if (s.colour[i].dirty_overlaps(block, blocks)) s.colour[i].dirty = {};
   }
   bool hit_depth = false;
@@ -2229,6 +3139,7 @@ void WritebackDk::before_memory_access(memory::LocalMemory &local, std::uint32_t
       for (int i = 0; i < kColourSlots; ++i) {
         Surface &c = s.colour[i];
         if (!c.overlaps(block, blocks)) continue;
+        if (lazy_mask & kSlotBit(i)) continue; // NX-2026-11-27-DG: the page reaches the GPU copy by itself
         trim_seeded(c, block, blocks);
       }
     }
@@ -2491,6 +3402,14 @@ bool WritebackDk::scanout_impl(std::uint32_t fbp_pages, std::uint32_t fbw, std::
     }
     ++stats_.gpu_scanouts;
     ++stats_.direct_presents;
+    // NX-2026-11-28-DR: frame boundary of the trace.
+    if (gt4_tr_state == 1) {
+      gt4_tr_state = 2;
+      std::fprintf(stderr, "[tr] frame begins\n");
+    } else if (gt4_tr_state == 2) {
+      gt4_tr_state = 3;
+      std::fprintf(stderr, "[tr] frame ends, %u lines\n", gt4_tr_lines);
+    }
     (void)error;
     return true;
   }
@@ -2570,11 +3489,27 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   State &s = *state_;
   if (s.gpu_error) return reject(stats_, Reject::Other);
   if (!accept_batch(batch, s.depth_available, stats_)) return false;
+  if (gt4_fs_skip_draw) return true; // NX-2026-11-27-DN: frame skip, nothing is drawn in this guest frame
+  apply_newer_pages(s, stats_, local); // NX-2026-11-27-DG: uploaded pages reach their targets before anything is drawn
 
   const auto &ctx = batch.state.ctx;
   const uint64_t prim = batch.state.effectivePrim;
   const bool tme = bit(prim, hwgs::primbit::kTme);
   const bool abe = bit(prim, hwgs::primbit::kAbe);
+  // NX-2026-11-28-DR
+  if (gt4_tr_state == 2 && gt4_tr_lines < 4000u) {
+    ++gt4_tr_lines;
+    std::fprintf(stderr,
+                 "[tr] draw prim=%u nv=%u frame %05x/%u/%02x msk=%08x tme=%d abe=%d tex %05x/%u/%02x %ux%u cbp=%05x tfx=%u "
+                 "box %d,%d-%d,%d test=%llx\n",
+                 static_cast<unsigned>(prim & 7u), static_cast<unsigned>(batch.vertices.size()),
+                 static_cast<unsigned>(hwgs::frame::Fbp(ctx.frame)) * 32u, static_cast<unsigned>(hwgs::frame::Fbw(ctx.frame)),
+                 static_cast<unsigned>(hwgs::frame::Psm(ctx.frame)), static_cast<unsigned>(hwgs::frame::Fbmsk(ctx.frame)), tme ? 1 : 0,
+                 abe ? 1 : 0, static_cast<unsigned>(hwgs::tex0::Tbp0(ctx.tex0)), static_cast<unsigned>(hwgs::tex0::Tbw(ctx.tex0)),
+                 static_cast<unsigned>(hwgs::tex0::Psm(ctx.tex0)), 1u << hwgs::tex0::Tw(ctx.tex0), 1u << hwgs::tex0::Th(ctx.tex0),
+                 static_cast<unsigned>(hwgs::tex0::Cbp(ctx.tex0)), static_cast<unsigned>(hwgs::tex0::Tfx(ctx.tex0)), batch.trace.xMin,
+                 batch.trace.yMin, batch.trace.xMax, batch.trace.yMax, static_cast<unsigned long long>(ctx.test));
+  }
   DepthUse depth = depth_use(ctx);
   if (depth.never) return true; // every pixel fails the depth test: nothing is written
   // Depth optional: draw in submission order when the depth path is off or the format is unknown.
@@ -2804,6 +3739,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   {
     Surface &cur = s.active_colour();
     if (!cur.same_target(frame_view)) {
+      prefetch_narrow(s, stats_, cur); // NX-2026-11-28-DV: the game leaves `cur`; a narrow one is copied out now
       // NX-2026-11-27-AA: any slot already holding this target wins; else a free slot; else the
       // least recently used slot other than the active one.
       int other_i = -1;
@@ -2845,6 +3781,8 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
         }
         victim.dirty = {};
         victim.seeded = {};
+        victim.newer_pending.clear(); // NX-2026-11-27-DG
+        victim.newer_synced.clear();
         victim.view = frame_view;
         victim.fbw = fbw;
         victim.psm_code = frame_psm_code;
@@ -2944,12 +3882,77 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
       }
       if (v_lo >= 0.0 && v_hi < th_d) tex_rows = std::min<uint32_t>(tex_rows, static_cast<uint32_t>(v_hi) + 2u);
     }
+    // NX-2026-11-27-DJ: the same for the columns (used by the block list below only): a texture
+    // declared 256 wide of which 208 columns were uploaded and are sampled.
+    uint32_t tex_cols = 1u << std::min<uint32_t>(hwgs::tex0::Tw(tex0), 10u);
+    {
+      const bool fst_uv = bit(prim, hwgs::primbit::kFst);
+      const double tw_d = static_cast<double>(tex_cols);
+      double u_lo = 1e30, u_hi = -1e30;
+      for (const auto &vx : batch.vertices) {
+        const double u = fst_uv ? vx.u / 16.0 : (vx.q != 0.0f ? static_cast<double>(vx.s) / vx.q * tw_d : 1e30);
+        u_lo = std::min(u_lo, u);
+        u_hi = std::max(u_hi, u);
+      }
+      if (u_lo >= 0.0 && u_hi < tw_d) tex_cols = std::min<uint32_t>(tex_cols, static_cast<uint32_t>(u_hi) + 2u);
+    }
+    // NX-2026-11-27-DK: for the block list, the rows and columns without the two spare ones. Run DJ:
+    // the reads still forcing a write-back were 64-wide textures one page before a 320x224 target
+    // (texture at 038e0, target at 03900, 132 per window): 32 rows are sampled, the spare rows
+    // made it 34, which is a second page, the first page of the target. A draw that maps texels
+    // 0..N onto its pixels samples texel centres up to N - 0.5, so row ceil(N) - 1 is the last one.
+    uint32_t list_rows = tex_rows, list_cols = tex_cols;
+    {
+      const bool fst_uv = bit(prim, hwgs::primbit::kFst);
+      const double tw_d = static_cast<double>(1u << std::min<uint32_t>(hwgs::tex0::Tw(tex0), 10u));
+      const double th_d = static_cast<double>(1u << std::min<uint32_t>(hwgs::tex0::Th(tex0), 10u));
+      double u_lo = 1e30, u_hi = -1e30, v_lo = 1e30, v_hi = -1e30;
+      for (const auto &vx : batch.vertices) {
+        const double u = fst_uv ? vx.u / 16.0 : (vx.q != 0.0f ? static_cast<double>(vx.s) / vx.q * tw_d : 1e30);
+        const double v = fst_uv ? vx.v / 16.0 : (vx.q != 0.0f ? static_cast<double>(vx.t) / vx.q * th_d : 1e30);
+        u_lo = std::min(u_lo, u);
+        u_hi = std::max(u_hi, u);
+        v_lo = std::min(v_lo, v);
+        v_hi = std::max(v_hi, v);
+      }
+      if (u_lo >= 0.0 && u_hi <= tw_d) list_cols = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(u_hi)));
+      if (v_lo >= 0.0 && v_hi <= th_d) list_rows = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(v_hi)));
+    }
     const uint32_t tex_blocks = tex_footprint_blocks(hwgs::tex0::Psm(tex0), hwgs::tex0::Tbw(tex0), tex_rows);
     // NX-2026-11-27-AA: remember which slots hold unflushed pixels under the texture, so the
     // flush path writes back only those.
     unsigned tex_hit_mask = 0;
+    // NX-2026-11-27-DH: a texture read that lies wholly in blocks an upload replaced (see
+    // Surface::newer_pending) finds current data in memory: that target is not written back.
+    static std::vector<std::uint32_t> tex_block_list;
+    const bool tex_list_ok = tex_read_blocks(tex0, list_cols, list_rows, tex_block_list);
     for (int i = 0; i < kColourSlots; ++i) {
-      if (s.colour[i].dirty_overlaps(hwgs::tex0::Tbp0(tex0), tex_blocks)) tex_hit_mask |= kSlotBit(i);
+      if (!s.colour[i].dirty_overlaps(hwgs::tex0::Tbp0(tex0), tex_blocks)) continue;
+      // NX-2026-11-27-DK: with the exact list, the target is written back only when one of the
+      // blocks really read lies in its unflushed rows and is not a block an upload replaced.
+      if (tex_list_ok) {
+        const Surface &c = s.colour[i];
+        bool needed = false, tracked = false;
+        for (const std::uint32_t b : tex_block_list) {
+          if (!c.dirty_overlaps(b, 1u)) continue;
+          if (newer_covers(c, b, 1u)) {
+            tracked = true;
+            continue;
+          }
+          needed = true;
+          break;
+        }
+        if (!needed) {
+          if (tracked) ++g_page_reads;
+          else ++g_exact_reads;
+          continue;
+        }
+      }
+      if (false) {
+        ++g_page_reads;
+        continue;
+      }
+      tex_hit_mask |= kSlotBit(i);
     }
     const bool colour_tex_hit = tex_hit_mask != 0;
     // NX-2026-11-27-T: a CT32 texture at the exact base/width of the other colour surface is
@@ -3233,6 +4236,11 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
       if (i != target && s.colour[i].dirty_overlaps(t.view.basePointer, blocks)) mask |= kSlotBit(i);
     }
     if (mask == 0) return true;
+    for (int i = 0; i < kColourSlots; ++i) { // NX-2026-11-27-DK
+      if (!(mask & kSlotBit(i))) continue;
+      hist_add(g_coh_hist, t.view.basePointer, t.fbw, t.psm_code, s.colour[i].view.basePointer, false, 0);
+      break;
+    }
     if (!flush_surfaces(s, stats_, local, mask, error)) return false;
     ++stats_.coherence_flushes;
     invalidate_flushed(s, stats_);
@@ -3527,11 +4535,10 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     // NX-2026-11-27-AD: key on the palette contents (FNV-1a), see TexKey.
     std::uint32_t clut_hash = 0;
     if (hwgs::IsIndexedPsm(hwgs::tex0::Psm(ctx.tex0))) {
-      const auto pal = clut.Decode(hwgs::tex0::Psm(ctx.tex0), hwgs::tex0::Cpsm(ctx.tex0), hwgs::tex0::Csa(ctx.tex0),
-                                   batch.state.env.texa);
-      clut_hash = 2166136261u;
-      for (uint32_t i = 0; i < pal.count; ++i) clut_hash = (clut_hash ^ pal.entries[i]) * 16777619u;
-      clut_hash |= 1u; // never 0: 0 means "no palette"
+      // NX-2026-11-28-DQ: the same value (FNV-1a of the decoded entries, bit 0 set so it is never
+      // 0, which means "no palette"), from the palette unit's remembered decode.
+      clut_hash = clut.DecodeHash(hwgs::tex0::Psm(ctx.tex0), hwgs::tex0::Cpsm(ctx.tex0), hwgs::tex0::Csa(ctx.tex0),
+                                  batch.state.env.texa);
     }
     // NX-2026-11-27-AW: decodes and GPU slots are keyed by content, not by address. The address
     // key (TEX0, TEXA, palette) only remembers the hash of the source bytes; it is hashed again
@@ -3541,8 +4548,70 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     const TexKey akey{ctx.tex0, batch.state.env.texa, clut_hash};
     if (s.tex_meta.size() > 8192u) s.tex_meta.clear();
     State::TexMeta &ameta = s.tex_meta[akey];
-    bool meta_stale = ameta.src_hash == 0;
-    if (!meta_stale && tex_written_since(s, ctx.tex0, ameta.clock)) {
+    // NX-2026-11-27-CT: a texture at the address the movie pieces went to is the published picture
+    // (see the note at the top of this file). Its key is the picture's serial number, so nothing is
+    // hashed and a picture already in a slot is found again.
+    bool movie_hit = false;
+    {
+      auto &mv = gt4_movie_gpu_ns::g;
+      const uint32_t mpsm = hwgs::tex0::Psm(ctx.tex0);
+      // NX-2026-11-27-CW: only a texture large enough to be the picture (the game also draws a
+      // 16x16 image it keeps at the same address; that one is read from GS memory as before).
+      if (mv.active && hwgs::tex0::Tbp0(ctx.tex0) == mv.dbp && (mpsm == hwgs::psm::kCt32 || mpsm == hwgs::psm::kCt24) &&
+          hwgs::tex0::Tw(ctx.tex0) >= 8u && hwgs::tex0::Th(ctx.tex0) >= 7u) {
+        if (mv.frame - mv.last_tile_frame > 3u) {
+          // The pieces stopped coming: the movie is over or paused in a way the game no longer
+          // refreshes. Write the last picture to GS memory once and go back to the ordinary path.
+          const auto cpsm = memory::decodePsm(0u);
+          if (cpsm) {
+            // NX-2026-11-27-CW: tile by tile. NX-2026-11-27-CX: each from the game's buffer.
+            using MG = gt4_movie_gpu_ns::MovieGpu;
+            const unsigned char *ram = gt4_guest_ram();
+            const unsigned ram_bytes = gt4_guest_ram_bytes();
+            const memory::BufferView mview{mv.dbp, mv.dbw, *cpsm};
+            for (unsigned ty = 0; ty < std::min<unsigned>(mv.used_h, MG::kMapTiles); ++ty) {
+              for (unsigned tx = 0; tx < std::min<unsigned>(mv.used_w, MG::kMapTiles); ++tx) {
+                const std::uint64_t src = mv.src_of[ty * MG::kMapTiles + tx];
+                const std::uint32_t address = static_cast<std::uint32_t>(src);
+                if (src <= MG::kMemory || static_cast<std::uint64_t>(address) + 1024u > ram_bytes) continue;
+                memory::hostToLocal(local, mview, memory::TransferRect{tx * 16u, ty * 16u, 16u, 16u},
+                                    std::span<const std::uint8_t>(ram + address, 1024u));
+              }
+            }
+          }
+          std::fill(mv.src_of.begin(), mv.src_of.end(), gt4_movie_gpu_ns::MovieGpu::kUntouched);
+          ++mv.map_gen;
+          mv.active = false;
+          ++mv.ends;
+          ameta.src_hash = 0; // hashed again below, from the memory just written
+          std::fprintf(stderr, "[movie-gpu] pieces stopped: last picture written to GS memory, texture path left\n");
+        } else {
+          movie_hit = true;
+          // NX-2026-11-27-CW: the picture and the tile map it is laid out by.
+          // NX-2026-11-27-CX: the map alone; a new picture changes its entries (address, serial).
+          ameta.src_hash = (0x4D4F564900000000ull ^ (mv.map_gen << 1)) | 1ull;
+          // NX-2026-11-27-CY: keyed by what the map holds, not by how often it changed. Run CX:
+          // the game's own 16x16 upload at 0,0 takes one tile away and the next movie piece gives
+          // it back every frame, so the change counter moved every frame and the texture was
+          // built and uploaded again each time (3198 fills in 4200 frames for a 30 pictures per
+          // second movie). The same map now gives the same key.
+          {
+            using MG = gt4_movie_gpu_ns::MovieGpu;
+            std::uint64_t hash = 1469598103934665603ull;
+            const unsigned tiles_x = std::min<unsigned>(mv.used_w, MG::kMapTiles);
+            const unsigned tiles_y = std::min<unsigned>(mv.used_h, MG::kMapTiles);
+            for (unsigned ty = 0; ty < tiles_y; ++ty)
+              for (unsigned tx = 0; tx < tiles_x; ++tx) hash = (hash ^ mv.src_of[ty * MG::kMapTiles + tx]) * 1099511628211ull;
+            ameta.src_hash = (0x4D4F564900000000ull ^ (hash << 1)) | 1ull;
+          }
+          ameta.stale = false;
+          ameta.clock = s.write_clock;
+          ++mv.binds;
+        }
+      }
+    }
+    bool meta_stale = !movie_hit && ameta.src_hash == 0;
+    if (!movie_hit && !meta_stale && tex_written_since(s, ctx.tex0, ameta.clock)) {
       meta_stale = true;
       ++stats_.tex_targeted_drops;
     }
@@ -3585,7 +4654,10 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
       std::vector<std::uint32_t> decoded;
       // Axis gate aligns with pixel::texture_axis_usable (log2 <= 10 → 1024). NX-2026-11-13-E:
       // do not soft-draw 1×1 white on TME reject — count Reject::Texture and skip the batch.
-      if (!decode_texture(batch, local, clut, decoded, tw, th) || tw == 0 || th == 0 || tw > 1024 ||
+      // NX-2026-11-27-CT: the movie picture comes from the decoder, not from GS memory.
+      const bool decoded_ok = movie_hit ? movie_fill_texture(local, decoded, tw, th, hwgs::tex0::Psm(ctx.tex0), batch.state.env.texa)
+                                        : decode_texture(batch, local, clut, decoded, tw, th);
+      if (!decoded_ok || tw == 0 || th == 0 || tw > 1024 ||
           th > 1024) {
         log_tex_reject("decode", key.tex0, tw, th);
         ++stats_.rejects[static_cast<int>(Reject::Texture)];
@@ -3778,6 +4850,11 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   if (s.vert_offset + verts.size() > s.vert_capacity || (s.recording && s.list_ops >= kMaxListOps)) {
     s.submit(stats_);
     s.submit_and_wait(stats_); // vertex ring is single-buffered; must reclaim before overwrite
+  } else if (gt4_gpu_eager && s.recording && s.list_ops - s.eager_mark >= kEagerOps) {
+    // NX-2026-11-28-DP: hand what is recorded so far to the GPU and keep recording.
+    s.eager_mark = s.list_ops;
+    s.submit(stats_);
+    ++gt4_gpu_eager_submits;
   }
   const bool lines = batch.prims.front().type == hwgs::PrimType::Line ||
                      batch.prims.front().type == hwgs::PrimType::LineStrip;
@@ -3893,6 +4970,11 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     const Rect before = cs.dirty;
     cs.dirty = unite(cs.dirty, area);
     cs.dirty_stamp = cs.stamp;
+    if (!cs.newer_synced.empty()) { // NX-2026-11-27-DG
+      cs.newer_synced.erase(std::remove_if(cs.newer_synced.begin(), cs.newer_synced.end(),
+                                           [&](const Surface::NewerRegion &e) { return !intersect(e.r, area).empty(); }),
+                            cs.newer_synced.end());
+    }
     // NX-2026-11-27-U: dirty is a bbox union. Log when it first spans more than one 448-row
     // field buffer, so stderr shows whether growth (not real overlap) drives tex-hit flushes.
     static std::uint64_t dirty_grow_logs = 0;

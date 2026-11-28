@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -31,6 +32,20 @@ extern "C" {
 void gt4_switch_vu_post(std::uint32_t type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes);
 int gt4_switch_on_vu_thread();
 int gt4_switch_vu_active();
+// NX-2026-11-27-DN: frame skip (see g_fs_gs_frame). Defined at the end of the block below.
+extern int gt4_frameskip_n, gt4_frameskip_phase;
+extern unsigned gt4_fs_vu_frame;
+extern int gt4_fs_skip_draw; // native/hw_gs/backend_dk/writeback_dk.cpp
+// NX-2026-11-27-CT: movie pictures straight to a GPU texture.
+extern int gt4_movie_gpu;          // native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_gs_movie_data;      // native/hw_gs/cpuref/cpuref_memory.cpp
+void gt4_movie_gpu_tile(unsigned address, unsigned serial);
+void gt4_movie_gpu_present();
+// private/switch-ipu-runtime/ipu.cpp: the game's current movie picture buffer (physical address,
+// bytes) and whether a picture was written to it within the last half second of guest frames.
+extern unsigned gt4_movie_rgba_base, gt4_movie_rgba_bytes;
+int gt4_movie_rgba_fresh(void);
+int gt4_movie_rgba_lookup(std::uint32_t phys, std::uint32_t qwc, unsigned *serial); // NX-2026-11-27-CX
 }
 #endif
 
@@ -57,6 +72,24 @@ bool g_vu_thread_running = false;
 enum : std::uint32_t { kVuGif = 100, kVuPriv = 101, kVuPresent = 102, kVuStop = 103 };
 
 enum : std::uint32_t { kCmdWrap = 0, kCmdGif = 1, kCmdPriv = 2, kCmdPresent = 3, kCmdStop = 4 };
+// NX-2026-11-27-CT: movie pieces without pixels, see gs_execute and gt4_movie_gif_tile.
+constexpr std::uint32_t kGifMovieFlag = 0x100u;
+
+// NX-2026-11-27-DN: frame skip, an experiment. With an empty file `frameskip2`, `frameskip3` or
+// `frameskip4` next to the program only one guest frame in 2, 3 or 4 is drawn:
+//   - the VU thread does not run VU1 programs in the other frames (runtime vu_micro.cpp
+//     run_entry), so they send no geometry;
+//   - the GS thread draws nothing in them (WritebackDk::draw_batch); uploads and register
+//     writes are still applied;
+//   - the screen keeps the last drawn frame: a frame is shown only at the vblank after a drawn
+//     frame ended (`frameskip.phase0`: at the vblank that ends it instead).
+// The game's own logic runs every frame, so it should run nearer its real speed while the
+// picture updates less often. A guest frame is what lies between two vblank markers; both
+// threads count the markers as they come down the queues, so they agree on which frames are
+// skipped. Effects that build on the previous frame's picture will show errors.
+std::uint32_t g_fs_gs_frame = 0;
+std::uint64_t g_fs_presented = 0, g_fs_held = 0;
+
 struct CmdHeader {
   std::uint32_t kind;
   std::uint32_t arg;   // GIF path or privileged address
@@ -81,14 +114,43 @@ void gs_execute(const CmdHeader &h, const std::uint8_t *payload) {
   switch (h.kind) {
     case kCmdGif: {
       gt4::perf::Scope scope(gt4::perf::kGif);
+      if (h.arg & kGifMovieFlag) {
+        // NX-2026-11-27-CT: pieces of a movie picture, sent without their pixels (value = qwords |
+        // first macroblock << 16). The parser gets zeros so its transfer state advances as usual;
+        // the upload sink skips the write (native/hw_gs/backend_dk/writeback_dk.cpp, top).
+        // NX-2026-11-27-CX: arg = path | flag | qwords << 16, value = address | serial << 32.
+        static std::vector<std::uint8_t> zeros(1u << 20);
+        const std::uint32_t qwc = (h.arg >> 16) & 0xFFFFu;
+        gt4_movie_gpu_tile(static_cast<unsigned>(h.value & 0xFFFFFFFFu), static_cast<unsigned>(h.value >> 32));
+        gt4_gs_movie_data = 1;
+        backend->gif_transfer(static_cast<int>(h.arg & 0xFFu), zeros.data(), static_cast<std::size_t>(qwc) * 16u);
+        gt4_gs_movie_data = 0;
+        break;
+      }
       backend->gif_transfer(static_cast<int>(h.arg), payload, h.bytes);
       break;
     }
     case kCmdPriv: backend->write_privileged(h.arg, h.value); break;
     case kCmdPresent: {
       gt4::perf::Scope scope(gt4::perf::kCoreGsFrame);
+      gt4_movie_gpu_present(); // NX-2026-11-27-CT
       backend->set_display_field((h.value & 1u) != 0);
-      backend->present(gt4::hw::PresentPhase::progressive);
+      {
+        // NX-2026-11-27-DN: frame skip. `ended` is the frame this vblank closes.
+        const std::uint32_t n = gt4_frameskip_n > 1 ? static_cast<std::uint32_t>(gt4_frameskip_n) : 1u;
+        const std::uint32_t ended = g_fs_gs_frame++;
+        const bool show = n == 1u || (gt4_frameskip_phase == 0 ? (ended % n) == 0u : (ended != 0u && ((ended - 1u) % n) == 0u));
+        gt4_fs_skip_draw = (n > 1u && (g_fs_gs_frame % n) != 0u) ? 1 : 0;
+        if (show) {
+          ++g_fs_presented;
+          backend->present(gt4::hw::PresentPhase::progressive);
+        } else {
+          ++g_fs_held;
+        }
+        if (n > 1u && (g_fs_gs_frame % 600u) == 0u)
+          std::fprintf(stderr, "[frameskip] n=%u phase=%d gs_frames=%u shown=%llu held=%llu\n", n, gt4_frameskip_phase, g_fs_gs_frame,
+                       static_cast<unsigned long long>(g_fs_presented), static_cast<unsigned long long>(g_fs_held));
+      }
       backend->next_frame();
       break;
     }
@@ -388,11 +450,20 @@ void coregs_set_vu_threaded(bool threaded) {
 }
 
 #if defined(__SWITCH__)
+// NX-2026-11-27-DN: frame skip state shared with the runtime (vu_micro.cpp) and game_main_nx.cpp.
+extern "C" {
+int gt4_frameskip_n = 1;       // draw one guest frame in this many
+int gt4_frameskip_phase = 1;   // 1: show at the vblank after a drawn frame ended; 0: at the vblank ending it
+unsigned gt4_fs_vu_frame = 0;  // vblank markers seen by the VU thread
+unsigned long long gt4_fs_vu_skipped = 0;  // VU1 program calls not run
+int gt4_vu_native = 1;  // NX-2026-11-28-DO: hand-written VU1 programs (runtime vu_micro.cpp); 0 with `vunative.off`
+int gt4_vu_native_27a8 = 1;  // NX-2026-11-28-EA: program 0x27a8 alone; 0 with `vunative27a8.off`
+}
+
 extern "C" void gt4_switch_vu_forward(std::uint32_t type, std::uint32_t arg0, std::uint32_t arg1,
                                       const std::uint8_t *payload, std::uint32_t bytes) {
-  (void)arg1;
   switch (type) {
-    case kVuGif: gs_post(kCmdGif, arg0, 0, payload, bytes); break;
+    case kVuGif: gs_post(kCmdGif, arg0, arg1, payload, bytes); break; // NX-2026-11-27-CT: arg1 carried (0 but for movie pieces)
     case kVuPriv: {
       std::uint64_t value = 0;
       if (bytes >= sizeof value) std::memcpy(&value, payload, sizeof value);
@@ -400,6 +471,7 @@ extern "C" void gt4_switch_vu_forward(std::uint32_t type, std::uint32_t arg0, st
       break;
     }
     case kVuPresent: {
+      ++gt4_fs_vu_frame; // NX-2026-11-27-DN: the VU thread's count of vblank markers
       std::uint64_t frame = 0;
       if (bytes >= sizeof frame) std::memcpy(&frame, payload, sizeof frame);
       gs_post(kCmdPresent, 0, frame, nullptr, 0);
@@ -435,6 +507,32 @@ void coregs_stop() {
 }
 
 bool coregs_active() { return g_active && g_dispatch && g_dispatch->hw_active(); }
+
+#if defined(__SWITCH__)
+// NX-2026-11-27-CT: called by the DMA code for every piece of data it is about to send to the GIF
+// (runtime dmac.cpp, channel 2), with the guest address the data comes from. Data that is whole
+// macroblocks of the movie picture the native decoder wrote is sent as a marked message without
+// the pixels and 1 is returned; anything else returns 0 and goes the usual way. Only with the GS
+// and VU threads running (the marked message travels the VU ring to keep its place in the order).
+// NX-2026-11-27-CV: the pieces travel VIF1 (DMA channel 1), so this is asked there now; it only
+// recognises the data and gives its macroblock number, the VIF code decides and sends (runtime
+// vif.cpp transfer_movie). gt4_movie_vu_gif_tail is the VU thread's end: the marked GS message.
+// NX-2026-11-27-CX: the marked message is arg = path | flag | qwords << 16, value = the piece's
+// physical address | the serial of its buffer's content << 32.
+extern "C" void gt4_movie_vu_gif_tail(std::uint32_t qwc, std::uint32_t address, std::uint32_t serial) {
+  gs_post(kCmdGif, 2u | kGifMovieFlag | (qwc << 16), static_cast<std::uint64_t>(address) | (static_cast<std::uint64_t>(serial) << 32),
+          nullptr, 0);
+}
+
+// NX-2026-11-27-CX: recognition is by the decoder's table of picture buffers (ipu.cpp
+// gt4_movie_rgba_lookup); the trace of builds CU to CW is gone.
+extern "C" int gt4_movie_gif_tile(std::uint32_t address, std::uint32_t qwc, unsigned *serial) {
+  if (!gt4_movie_gpu || (address & 0x80000000u) || qwc > 0xFFFFu) return 0;
+  if (!gt4_movie_rgba_lookup(address & 0x1FFFFFFFu, qwc, serial)) return 0;
+  if (!coregs_active() || !g_thread_running || !via_vu_ring()) return 0;
+  return 1;
+}
+#endif
 
 bool coregs_gif_transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
   if (!coregs_active() || !data || qwc == 0) return false;

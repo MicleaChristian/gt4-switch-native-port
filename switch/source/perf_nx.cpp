@@ -27,6 +27,7 @@ extern unsigned long long gt4_ee_io_ticks[40];
 extern unsigned long long gt4_ipu_ticks[4];
 extern unsigned long long gt4_ipu_cmds[16];
 extern unsigned long long gt4_ipu_stalls;
+extern unsigned long long gt4_ee_mirror_calls; // NX-2026-11-27-CI: runtime memory.cpp
 extern unsigned long long gt4_ipu_kind_ticks[16];
 extern unsigned long long gt4_ipu_csc_mb[2];
 }
@@ -109,6 +110,7 @@ struct Sys {
   unsigned long long io_calls[40] = {}, io_ticks[40] = {};
   unsigned long long ipu_ticks[4] = {}, ipu_cmds[16] = {}, ipu_stalls = 0;
   unsigned long long ipu_kind[16] = {}, ipu_csc_mb[2] = {};
+  unsigned long long mirror_calls = 0;
   FILE *log = nullptr;
 } g_sys;
 
@@ -210,6 +212,17 @@ void sys_report(std::uint64_t guest_frame, std::uint64_t window_ticks, float wor
     if (!g_sys.log && !g_app_dir.empty()) g_sys.log = std::fopen((g_app_dir + "/sys" + g_log_tag + ".log").c_str(), "wb");
     if (g_sys.log) std::fprintf(g_sys.log, "%s\n", ee_line);
 
+    {
+      // NX-2026-11-27-CI: main RAM accesses through mirror addresses, per frame (served without
+      // the device path; not in the [ee-io] columns).
+      const unsigned long long mc = gt4_ee_mirror_calls - g_sys.mirror_calls;
+      g_sys.mirror_calls = gt4_ee_mirror_calls;
+      char mirror_line[96];
+      std::snprintf(mirror_line, sizeof mirror_line, "[ee-mirror] f=%llu ram_mirror_accesses=%.0f/frame",
+                    static_cast<unsigned long long>(guest_frame), static_cast<double>(mc) / f);
+      std::fprintf(stderr, "%s\n", mirror_line);
+      if (g_sys.log) std::fprintf(g_sys.log, "%s\n", mirror_line);
+    }
     // NX-2026-11-27-BI: the six devices with the most slow-path time, per frame:
     // name:calls(ms). ipuR<n> / ipuW<n> = read / write of IPU register 0x10002000 + 4 * n
     // (0 CMD, 4 CTRL, 8 BP, 12 TOP).
@@ -591,6 +604,7 @@ struct ProfThread {
   char name[8] = {};
   std::uint32_t *hist = nullptr;
   std::uint64_t total = 0, outside = 0, failed = 0;
+  std::uint64_t in_svc = 0; // NX-2026-11-27-CS: samples taken inside a system call
 };
 
 ProfThread g_prof_threads[kProfThreads];
@@ -648,7 +662,20 @@ void prof_thread_main(void *) {
         continue;
       }
       ++t.total;
-      const std::uint64_t off = ctx.pc.x - base;
+      // NX-2026-11-27-CS: a thread inside a system call is counted at the place that called the
+      // libnx stub (link register), not at the stub. The stubs are 8 bytes each, so their 64-byte
+      // buckets mixed several calls and said nothing about who waits (run CR: "svcArbitrateUnlock"
+      // 8.6% of the main thread, caller unknown). The instruction before pc is then `svc #n`.
+      std::uint64_t pc = ctx.pc.x;
+      if (pc - base >= 4u && pc - base < kProfBuckets * 64u) {
+        std::uint32_t insn;
+        std::memcpy(&insn, reinterpret_cast<const void *>(pc - 4u), 4);
+        if ((insn & 0xFFE0001Fu) == 0xD4000001u && ctx.lr >= 4u) {
+          pc = ctx.lr - 4u;
+          ++t.in_svc;
+        }
+      }
+      const std::uint64_t off = pc - base;
       if (off < kProfBuckets * 64u) ++t.hist[off >> 6];
       else ++t.outside;
     }

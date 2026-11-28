@@ -62,12 +62,15 @@ void LocalMemorySink::NotifyAccess(uint32_t block, uint32_t widthUnits, uint32_t
 extern "C" {
 struct Gt4GsWriteInfo {
     unsigned valid, base, bw, psm, x0, y0, w, h, page_rows, page_w, exact_first, exact_blocks;
+    // NX-2026-11-27-DF: as exact_first / exact_blocks, for the rows of the transfer from this
+    // write on (see NotifyWrite's hAhead). 0 blocks when not known or not whole pages.
+    unsigned ahead_first, ahead_blocks;
 };
 Gt4GsWriteInfo gt4_gs_write_info = {};
 }
 
 void LocalMemorySink::NotifyWrite(uint32_t block, uint32_t widthUnits, uint32_t psm, uint32_t x, uint32_t y, uint32_t w,
-                                  uint32_t h) {
+                                  uint32_t h, uint32_t hAhead) {
     if (!accessHook_) return;
     uint32_t pageRows = 32u, unitsPerPage = 1u;
     switch (psm) {
@@ -107,6 +110,16 @@ void LocalMemorySink::NotifyWrite(uint32_t block, uint32_t widthUnits, uint32_t 
             info.exact_blocks = static_cast<unsigned>(count);
         }
     }
+    // NX-2026-11-27-DF: the same range for all the rows still to come of this transfer.
+    if (hAhead > h && x == 0u && units % unitsPerPage == 0u && w == perRow * unitsPerPage * 64u && y % pageRows == 0u &&
+        hAhead % pageRows == 0u) {
+        const uint64_t first = static_cast<uint64_t>(block) + static_cast<uint64_t>(y / pageRows) * perRow * 32u;
+        const uint64_t count = static_cast<uint64_t>(hAhead / pageRows) * perRow * 32u;
+        if (first + count <= 16384u) {
+            info.ahead_first = static_cast<unsigned>(first);
+            info.ahead_blocks = static_cast<unsigned>(count);
+        }
+    }
     gt4_gs_write_info = info;
     // NX-2026-11-27-BS: a 32-bit or 24-bit rectangle inside the first page of its buffer touches
     // only the blocks its 8x8 cells map to (the GS block order inside a page, same table as
@@ -138,11 +151,26 @@ void LocalMemorySink::NotifyWrite(uint32_t block, uint32_t widthUnits, uint32_t 
 
 void LocalMemorySink::InvalidateDestination(const UploadCommit& commit) {
     // The CPU reference has no caches to drop: the SLM is always the truth.
-    NotifyWrite(commit.dbp, commit.dbw, commit.dpsm, commit.dsax, commit.dsay, commit.rrw, commit.rrh);
+    NotifyWrite(commit.dbp, commit.dbw, commit.dpsm, commit.dsax, commit.dsay, commit.rrw, commit.rrh, commit.rowsAhead);
+}
+
+// NX-2026-11-27-CT: movie pieces (see the note at the top of backend_dk/writeback_dk.cpp).
+// gt4_gs_movie_data is set by the host while it parses a message whose image data is a piece of a
+// movie picture sent without its pixels; the hook, when set, sees every upload and returns 1 for
+// the ones that must not be written.
+extern "C" {
+int gt4_gs_movie_data = 0;
+int (*gt4_gs_movie_commit_hook)(int flagged, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w,
+                                unsigned h) = nullptr;
 }
 
 void LocalMemorySink::CommitUpload(const UploadCommit& commit, const uint8_t* bytes, size_t byteCount) {
-    NotifyWrite(commit.dbp, commit.dbw, commit.dpsm, commit.dsax, commit.dsay, commit.rrw, commit.rrh);
+    if (gt4_gs_movie_commit_hook &&
+        gt4_gs_movie_commit_hook(gt4_gs_movie_data, commit.dbp, commit.dbw, commit.dpsm, commit.dsax, commit.dsay, commit.rrw,
+                                 commit.rrh)) {
+        return;  // NX-2026-11-27-CT
+    }
+    NotifyWrite(commit.dbp, commit.dbw, commit.dpsm, commit.dsax, commit.dsay, commit.rrw, commit.rrh, commit.rowsAhead);
     const auto psm = memory::decodePsm(commit.dpsm);
     if (!psm) {
         return;  // invalid PSM: the transfer is dropped (counted by the front end's rules)

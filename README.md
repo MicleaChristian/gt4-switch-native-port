@@ -1,9 +1,9 @@
 <div align="center">
 
-# GT4Recomp NX
+# GT4 Switch Native Port
 
-**Gran Turismo 4, statically recompiled, running as Nintendo Switch homebrew.**<br>
-A work-in-progress port of [GT4Recomp](https://github.com/moesuito/gt4-staticrecomp) to the Switch.
+**Gran Turismo 4 as a native Nintendo Switch homebrew program.**<br>
+Recompiled game code, with native video and graphics in place of PS2 hardware emulation. Work in progress.
 
 ![Status](https://img.shields.io/badge/status-work%20in%20progress-d29922?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Nintendo%20Switch-homebrew%20NRO-e60012?style=for-the-badge)
@@ -13,13 +13,30 @@ A work-in-progress port of [GT4Recomp](https://github.com/moesuito/gt4-staticrec
 
 </div>
 
-This repository is a fork of [moesuito/gt4-staticrecomp](https://github.com/moesuito/gt4-staticrecomp), the static
-recompilation of **Gran Turismo 4 (NTSC-U, SCUS-97328)** for Windows. This fork takes the same recompiled game code
-and brings it to the **Nintendo Switch** as a homebrew `.nro`, with a GPU renderer written for the console's own
-graphics API (deko3d).
+This project started as a Switch port of [GT4Recomp](https://github.com/moesuito/gt4-staticrecomp) by moesuito, the
+static recompilation of **Gran Turismo 4 (NTSC-U, SCUS-97328)** for Windows, and keeps that project's full history
+and layout. Its goal is now different, so it lives in its own repository.
 
-The Switch work lives on the branch
-[`task/174-switch-nro-port`](https://github.com/MicleaChristian/gt4-NX-staticrecomp/tree/task/174-switch-nro-port).
+## Scope: a native port, not an emulated one
+
+GT4Recomp runs the game's recompiled code on top of software models of the PS2's hardware: the VU1 vector unit, the
+Graphics Synthesizer (GS) and the IPU video decoder. On a PC that is fast enough. On a Switch at its stock clock it is
+not: release 0.2.0 reaches 11 to 15 FPS in a race, with whole CPU cores spent imitating PS2 chips.
+
+**The goal of this repository is to remove that hardware layer.** The game's logic and physics stay as recompiled
+code. Everything that feeds the screen is replaced, stage by stage, with code written for the Switch, so that the
+game's draw requests go to the Switch GPU directly instead of passing through an imitation of VU1 and the GS.
+
+| Stage | PS2 part replaced | Native replacement | State |
+|---|---|---|---|
+| 1 | IPU video decoder (menu and intro videos) | MPEG-2 decoder on its own CPU core, pictures sent straight to a GPU texture | Working in development builds, not in 0.2.0 |
+| 2 | VU1 vertex programs and the GS | Native renderer: the game's models and draw lists drawn directly with deko3d | In progress |
+| 3 | Remaining PS2 services (sound, timing, disc) | Native versions, only where measurements show a need | Not started |
+
+Long term, recompiled game code is to be replaced by decompiled, readable source where that is practical.
+
+Release 0.2.0 is the last version built on the emulated VU1 and GS path. The earlier fork that held it is
+[gt4-NX-staticrecomp](https://github.com/MicleaChristian/gt4-NX-staticrecomp).
 
 > [!IMPORTANT]
 > **You need your own original copy of the game.** This project does not include or distribute Gran Turismo 4. To
@@ -56,7 +73,7 @@ screens. Speeds are 15-second averages from the built-in logs, measured on a fir
 
 With the console overclocked (CPU 1785 MHz) the race runs at about 20 FPS; that does not count toward 1.0.
 
-What already works:
+What already works (0.2.0, still on the emulated VU1 and GS path):
 
 - The game's own code (EE) and its VU1 vertex programs run as precompiled native ARM code. Nothing is translated
   while the game runs.
@@ -73,19 +90,21 @@ Known problems:
 - A long stall when a car fades in on the car select screen.
 - Choppy sound when the game runs below full speed.
 
-## How it works
+## How it works today
 
 The upstream project translates the PS2 game's machine code ahead of time into C++, and reproduces the PS2 hardware
 the game talks to in software. This is a **hybrid recompilation**: PS2 hardware is still modelled in software, so
-there is no claim of zero emulation. This fork compiles that same C++ for the Switch's ARM processor and replaces the
-parts that depend on the host machine:
+there is no claim of zero emulation yet. Removing that layer is the work described under
+[Scope](#scope-a-native-port-not-an-emulated-one). Release 0.2.0 compiles the same C++ for the Switch's ARM processor
+and replaces the parts that depend on the host machine:
 
 - **Game code:** the recompiled EE units and VU1 programs, built with devkitA64.
 - **Graphics:** the CoreGS front end from upstream, with a new back end that draws on the Switch GPU (deko3d) and
   writes pixels back to the PS2's video memory only when the game really reads them.
 - **Platform layer:** audio, input, file access, threads and timing through libnx.
 
-Design notes: [docs/SWITCH-PORT-PLAN.md](docs/SWITCH-PORT-PLAN.md). Upstream architecture:
+Design notes: [docs/SWITCH-PORT-PLAN.md](docs/SWITCH-PORT-PLAN.md),
+[docs/NATIVE-PORT-PLAN.md](docs/NATIVE-PORT-PLAN.md). Upstream architecture:
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Requirements
@@ -97,12 +116,16 @@ Design notes: [docs/SWITCH-PORT-PLAN.md](docs/SWITCH-PORT-PLAN.md). Upstream arc
 
 ## Install
 
-There is no packaged release yet. To try a development build:
+Download the latest [release](https://github.com/MicleaChristian/gt4-switch-native-port/releases):
 
-1. Build `gt4recomp.nro` (see below).
-2. Create the folder `switch/GT4` on the SD card.
-3. Copy `gt4recomp.nro` and your `.iso` into it.
+1. Unpack `GT4Recomp-NX-0.2.0.zip` and copy the folder `sd/switch` onto the root of the SD card. You now have
+   `switch/GT4/gt4recomp.nro`.
+2. Copy your `.iso` into `switch/GT4/` (the card must be exFAT if the image is larger than 4 GiB).
+3. On a PC with Python 3, make `core.elf` from your own disc image with the tool in the zip (`tools/make-core-elf.cmd`
+   on Windows, `tools/make-core-elf.sh` on Linux or macOS) and copy it into `switch/GT4/`.
 4. Start it from the homebrew menu.
+
+Full notes are in `INSTALL.txt` inside the zip.
 
 Logs are written next to the program (`stderr_*.log`, `perf_*.log`, `sys_*.log`, `prof_*.log`).
 
@@ -127,7 +150,7 @@ If you want to support the Switch port:
 The recompilation itself is the work of the upstream project. If you enjoy it, please support them as well:
 [ko-fi.com/moesuito](https://ko-fi.com/moesuito).
 
-Bug reports are welcome in the [issues](https://github.com/MicleaChristian/gt4-NX-staticrecomp/issues). Please say
+Bug reports are welcome in the [issues](https://github.com/MicleaChristian/gt4-switch-native-port/issues). Please say
 which Switch model you use, docked or handheld, and attach the log files.
 
 ## Credits
@@ -141,7 +164,7 @@ and Luan Antony ([luanantony](https://github.com/luanantony)).
 
 | Project | Author | What it gives this project |
 |---|---|---|
-| [GT4Recomp](https://github.com/moesuito/gt4-staticrecomp) (MIT) | moesuito and contributors | The PC recompilation this repository is a fork of. |
+| [GT4Recomp](https://github.com/moesuito/gt4-staticrecomp) (MIT) | moesuito and contributors | The PC recompilation this repository grew out of and still carries the history of. |
 | gt4-staticrecomp, the original project | [Kaezzey](https://github.com/Kaezzey) (Niket Shah) | Where GT4Recomp started. |
 | [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) (MIT) | snuri00 | The runtime foundation: EE-to-C++ translator, PS2 hardware models and the original VU1 compiler. |
 | [gt4-decomp](https://github.com/gustavocanepa/gt4-decomp) (MIT) | gustavocanepa | GT4's decompilation: function names, class layouts and engine notes. |

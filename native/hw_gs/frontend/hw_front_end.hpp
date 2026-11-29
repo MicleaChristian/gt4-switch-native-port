@@ -39,6 +39,10 @@ struct FrontEndOptions {
     // internal scale above 1 it covers samples between the centres (GT4's sub-pixel strip pieces, thin far-away
     // geometry), so a renderer at scale keeps it (the reference culls it only at 1x, Q-GSDX-COMPARISON 23).
     bool cullUncovered = true;
+    // NX-2026-11-29-EL: triangle strip runs (StripVertices) in one loop with the registers read once and no
+    // candidate copies (FrontEnd::StripRun). Same queue, batches, counters and flush decisions as Kick per vertex;
+    // false keeps Kick per vertex (the A/B oracle, tools/emu-debug/fe_replay).
+    bool stripRun = true;
 };
 
 enum class SyncKind : uint8_t { Signal, Finish, Label };
@@ -133,6 +137,7 @@ private:
     };
 
     void TakeSnapshot(uint32_t contextIndex);
+    void StripRun(const StripVertex* vertices, size_t count);  // NX-2026-11-29-EL
     Vertex MakeVertex(const GifKick& kick, const ContextRegs& ctx) const;
     bool BuildCandidate(PrimType type, Candidate& candidate) const;
     bool ShouldDraw(const Candidate& candidate, PrimType type, uint32_t contextIndex,

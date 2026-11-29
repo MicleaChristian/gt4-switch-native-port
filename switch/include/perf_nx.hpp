@@ -70,6 +70,9 @@ struct FrameExtras {
 
 void open_log(const char *app_dir, const char *tag = "");
 void close_log();
+// NX-2026-11-28-EG: writes the buffered perf and sys logs to the card (background thread of
+// switch/source/game_main_nx.cpp).
+void flush_logs();
 // Called once per guest vblank. `extras` may be null (zeros).
 void on_vblank(std::uint64_t guest_frame, std::uint64_t vu1_interpreted_calls, const FrameExtras *extras);
 

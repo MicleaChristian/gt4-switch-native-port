@@ -12,6 +12,9 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h> // NX-2026-11-29-EN: the 32-bit row-pair copy in hostToLocal
+#endif
 
 namespace hwgs::memory {
 namespace {
@@ -612,6 +615,10 @@ struct UploadTable {
     // against the table itself when it is built, so the copy below needs one look-up per eight
     // pixels instead of one per pair.
     bool groups8 = false;
+    // NX-2026-11-29-EM: groups8, and in every even row the eight pixels of the next row lie 8 bytes after
+    // those of this row (o+8, o+12, o+24, ...): rows 2k and 2k+1 share each 16-byte piece of a block
+    // column. Checked against the table like groups8.
+    bool pairs16 = false;
 };
 
 const UploadTable& uploadTable(std::size_t tableIndex, const PsmInfo& info, std::uint32_t bpp) {
@@ -646,6 +653,16 @@ const UploadTable& uploadTable(std::size_t tableIndex, const PsmInfo& info, std:
                 for (std::uint32_t k = 0; k < 8u && ok; ++k) ok = table.offset[i + k] == first + kStep[k];
             }
             table.groups8 = ok;
+            // NX-2026-11-29-EM: see UploadTable::pairs16.
+            if (ok && info.pageHeight % 2u == 0u && source.size() == static_cast<std::size_t>(info.pageWidth) * info.pageHeight) {
+                for (std::uint32_t r = 0; r + 1u < info.pageHeight && ok; r += 2u) {
+                    for (std::uint32_t x = 0; x < info.pageWidth && ok; x += 8u) {
+                        const std::size_t i0 = static_cast<std::size_t>(r) * info.pageWidth + x;
+                        ok = table.offset[i0 + info.pageWidth] == table.offset[i0] + 8u;
+                    }
+                }
+                table.pairs16 = ok;
+            }
         }
     }
     return table;
@@ -678,6 +695,66 @@ std::uint32_t hostToLocal(LocalMemory& memory,
                 const std::uint32_t pageRow = (y >> walker.heightShift) * walker.perRow;
                 std::uint32_t x = rect.x;
                 const std::uint32_t end = rect.x + rect.width;
+                // NX-2026-11-29-EM: rows y and y + 1 (y even) together when every group of eight starts on a
+                // multiple of 8 (see UploadTable::pairs16): each 64-byte block column piece gets its eight
+                // 8-byte pairs, row y and row y + 1 alternating, in one contiguous store. Same bytes at the same
+                // addresses as the row-by-row copy below. Run EK, race: hostToLocal was 8.7% of the GS thread,
+                // most of it the eight 32-bit images of 64 x 672..1216 the game uploads every frame.
+                if (bpp == 32u && table.pairs16 && (y & 1u) == 0u && row + 1u < rect.height && (rect.x & 7u) == 0u &&
+                    (rect.width & 7u) == 0u) {
+                    const std::uint8_t* src0 = src + index * 4u;
+                    const std::uint8_t* src1 = src0 + static_cast<std::size_t>(rect.width) * 4u;
+                    while (x < end) {
+                        const std::uint32_t pageX = x >> walker.widthShift;
+                        const std::uint32_t spanEnd = std::min(end, (pageX + 1u) << walker.widthShift);
+                        const std::uint32_t base =
+                            ((destination.basePointer + kBlocksPerPage * (pageRow + pageX)) % kBlocksTotal) * kBlockBytes;
+                        const std::uint32_t inPage = x & (pageWidth - 1u);
+                        const std::uint32_t count = spanEnd - x;
+                        gt4_upload_pixels[0] += 2u * count;
+                        for (std::uint32_t k = 0; k < count; k += 8u) {
+                            const std::uint32_t at = (base + rowOffset[inPage + k]) & kLocalMemoryMask;
+                            const std::uint8_t* a = src0 + static_cast<std::size_t>(x - rect.x + k) * 4u;
+                            const std::uint8_t* b = src1 + static_cast<std::size_t>(x - rect.x + k) * 4u;
+#if defined(__aarch64__)
+                            // NX-2026-11-29-EN: the interleave in NEON registers. Run EM built it in an array
+                            // on the stack (8-byte stores read back by the 64-byte copy), which the Switch's
+                            // CPU cannot forward from store to load: the copy got 43% slower per MiB there,
+                            // while it was faster on the PC. Same bytes, same order.
+                            if (at + 64u <= kLocalMemoryBytes) {
+                                const uint64x2_t a01 = vreinterpretq_u64_u8(vld1q_u8(a));
+                                const uint64x2_t a23 = vreinterpretq_u64_u8(vld1q_u8(a + 16));
+                                const uint64x2_t b01 = vreinterpretq_u64_u8(vld1q_u8(b));
+                                const uint64x2_t b23 = vreinterpretq_u64_u8(vld1q_u8(b + 16));
+                                std::uint8_t* to = bytes + at;
+                                vst1q_u8(to, vreinterpretq_u8_u64(vzip1q_u64(a01, b01)));
+                                vst1q_u8(to + 16, vreinterpretq_u8_u64(vzip2q_u64(a01, b01)));
+                                vst1q_u8(to + 32, vreinterpretq_u8_u64(vzip1q_u64(a23, b23)));
+                                vst1q_u8(to + 48, vreinterpretq_u8_u64(vzip2q_u64(a23, b23)));
+                            } else
+#endif
+                            if (at + 64u <= kLocalMemoryBytes) {
+                                std::uint64_t ra[4], rb[4], out[8];
+                                std::memcpy(ra, a, 32);
+                                std::memcpy(rb, b, 32);
+                                for (int j = 0; j < 4; ++j) {
+                                    out[2 * j] = ra[j];
+                                    out[2 * j + 1] = rb[j];
+                                }
+                                std::memcpy(bytes + at, out, 64);
+                            } else {
+                                for (std::uint32_t j = 0; j < 4u; ++j) {
+                                    std::memcpy(bytes + ((at + 16u * j) & kLocalMemoryMask), a + 8u * j, 8);
+                                    std::memcpy(bytes + ((at + 16u * j + 8u) & kLocalMemoryMask), b + 8u * j, 8);
+                                }
+                            }
+                        }
+                        x = spanEnd;
+                    }
+                    index += 2u * static_cast<std::uint64_t>(rect.width);
+                    ++row;
+                    continue;
+                }
                 while (x < end) {
                     const std::uint32_t pageX = x >> walker.widthShift;
                     const std::uint32_t spanEnd = std::min(end, (pageX + 1u) << walker.widthShift);

@@ -76,6 +76,9 @@ const char *const kLane = "xyzw";
 
 bool lane(unsigned dest, int i) { return dest & (8u >> i); }
 
+// NX-2026-11-29-EQ: true while the function being emitted takes the fast form (FastOptions).
+bool g_fast_now = false;
+
 // Which observable results of one instruction must be computed. The donor
 // interpreter keeps MAC/status/clip for every write; the emitted code keeps only
 // what a later reader or the program exit can see (see FunctionGenerator::observe).
@@ -545,7 +548,9 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t mask) {
         case 0x69: c = std::format("set_vi(r, {}, vu::itop()); ", it); break;
         case 0x6C: c = std::format("vu::kick(1, r.vi[{}]); ", is); l.kick = true; break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
-            c = std::format("efu(r, {}u, {}u, {}u); ", index, fs, fsf);
+            // NX-2026-11-29-EQ: efu reads VF fs from Vu0Regs; the fast form writes its local copy
+            // back first (the marker becomes that write in localize_vf).
+            c = std::format("{}efu(r, {}u, {}u, {}u); ", g_fast_now && fast_options().local_registers && fs ? std::format("@VFOUT{}@ ", fs) : std::string(), index, fs, fsf);
             break;
         case 0x7B: break;
         default: l.supported = false; break;
@@ -633,6 +638,55 @@ std::string localize_vi(std::string o, const std::string &extra_sync) {
     return o;
 }
 
+// NX-2026-11-29-EQ: fast form. Keeps VF1..VF31, ACC, VF0 (read only: nothing writes it) and the
+// step budget in local variables, the registers as vectors (v4u). Every use of r.vf[n], r.acc and
+// ctx.budget in the function text becomes the local: vload(x) the vector itself, vstore(x, v) an
+// assignment (vput), &x its bytes, x.w[i] a lane, and any other use (an argument that takes a
+// Reg128) a Reg128 copy (as_reg). The declarations replace the VUGEN_VF_LOCALS marker; `sync`
+// receives the write-back for every exit (it joins VUGEN_SYNC). The marker "@VFOUTn@ " (before an
+// EFU instruction) becomes the write-back of VF n alone. The tokens are exact ("r.vf[1]" never
+// matches inside "r.vf[12]"), and the replacement runs before any write-back text is added.
+// (Run EQ, PC: Reg128 locals stayed on the stack, with lane-by-lane copies; vectors do not.)
+void localize_register(std::string &o, const std::string &reg, const std::string &local) {
+    replace_all(o, "vload(" + reg + ")", local);
+    replace_all(o, "vstore(" + reg + ", ", "vput(" + local + ", ");
+    replace_all(o, "&" + reg, "&" + local);
+    replace_all(o, reg + ".w[", local + "[");
+    replace_all(o, reg + ".sw[", "((v4i)" + local + ")[");
+    replace_all(o, reg, "as_reg(" + local + ")");
+}
+
+std::string localize_vf(std::string o, std::string &sync) {
+    std::string declarations;
+    bool local[32] = {};
+    for (int n = 0; n < 32; ++n) {
+        const std::string token = std::format("r.vf[{}]", n);
+        if (o.find(token) == std::string::npos) continue;
+        localize_register(o, token, std::format("f{}", n));
+        local[n] = true;
+        if (n == 0) {
+            declarations += "    const v4u f0 = vload(r.vf[0]);\n";
+        } else {
+            declarations += std::format("    v4u f{0} = vload(r.vf[{0}]);\n", n);
+            sync += std::format("vstore(r.vf[{0}], f{0}); ", n);
+        }
+    }
+    if (o.find("r.acc") != std::string::npos) {
+        localize_register(o, "r.acc", "facc");
+        declarations += "    v4u facc = vload(r.acc);\n";
+        sync += "vstore(r.acc, facc); ";
+    }
+    if (o.find("ctx.budget") != std::string::npos) {
+        replace_all(o, "ctx.budget", "budget");
+        declarations += "    std::uint32_t budget = ctx.budget;\n";
+        sync += "ctx.budget = budget; ";
+    }
+    for (int n = 1; n < 32; ++n)
+        replace_all(o, std::format("@VFOUT{}@ ", n), local[n] ? std::format("vstore(r.vf[{0}], f{0}); ", n) : std::string());
+    replace_all(o, "    VUGEN_VF_LOCALS;\n", declarations);
+    return o;
+}
+
 // Observation windows, in instructions. FlagPipe::mac_slot reads the newest MAC
 // entry with mac_ts + 4 <= t, and clip() the newest clip entry with clip_ts + 3 <= t,
 // so a write at distance k from a reader is seen only if no later write of the same
@@ -661,10 +715,20 @@ struct Observed {
 // its branch. A successor of -1 marks an exit.
 class FunctionGenerator {
 public:
-    explicit FunctionGenerator(ProgramRecord &record) : record_(record), code_(record.image.data()), profile_(unit_profile(record.unit)), mask_(profile_.code_mask()) {}
+    explicit FunctionGenerator(ProgramRecord &record, bool allow_extension = true)
+        : record_(record), code_(record.image.data()), profile_(unit_profile(record.unit)), mask_(profile_.code_mask()), allow_extension_(allow_extension) {}
 
     std::string run() {
         pcs_ = ps2::vu::reachable(code_, mask_, record_.entry);
+        // NX-2026-11-29-EQ: the fast form (FastOptions), VU1 only, unless the key is listed plain.
+        const FastOptions &fast = fast_options();
+        fast_ = fast.enabled && profile_.unit == 1 &&
+                std::find(fast.plain_keys.begin(), fast.plain_keys.end(), record_.key) == fast.plain_keys.end();
+        g_fast_now = fast_;
+        if (fast_ && allow_extension_) extend_region();
+        record_.fast = fast_;
+        record_.continue_targets = continue_targets_;
+        record_.fast_instructions = fast_ ? pcs_.size() : 0;
         in_.insert(pcs_.begin(), pcs_.end());
         analyze();
         record_.fallback_sites = fallback_count_;
@@ -689,6 +753,7 @@ private:
     const std::uint8_t *code_;
     const UnitProfile &profile_;
     const std::uint32_t mask_;
+    const bool allow_extension_;  // NX-2026-11-29-EQ: false for the retry of a refused extended function
     std::vector<std::uint32_t> pcs_;
     std::set<std::uint32_t> dispatch_targets_;  // VU0: static return sites of jump-register dispatch
     std::set<std::uint32_t> in_;
@@ -706,6 +771,55 @@ private:
     std::vector<std::uint32_t> exit_pcs_;
     std::string refusal_;
     bool uses_dispatch_ = false, uses_exhausted_ = false;
+    // NX-2026-11-29-EQ: fast form. Jump targets continued inside the function, the key of the
+    // program the runtime must have registered at each, and the flag write-back before the restart.
+    bool fast_ = false;
+    std::vector<std::uint32_t> continue_targets_;
+    std::map<std::uint32_t, std::uint64_t> continue_keys_;
+    std::string restart_sync_;
+
+    // NX-2026-11-29-EQ: the targets a jump to a register can take that the program sets itself: a
+    // constant loaded with IADDIU from VI0 into the register a JR/JALR of the region jumps through,
+    // or the link of a BAL/JALR into such a register. Each target's reachable code joins the region
+    // (repeated until nothing new is found), and the target becomes a continuation label of the
+    // dispatch, unless it is listed in no_continue. Added code is entered only through the dispatch,
+    // after the restart that a new program would make (see dispatch_text).
+    void extend_region() {
+        const FastOptions &fast = fast_options();
+        std::set<std::uint32_t> region(pcs_.begin(), pcs_.end());
+        std::set<std::uint32_t> targets;
+        for (bool grew = true; grew;) {
+            grew = false;
+            std::set<unsigned> jump_registers;
+            for (std::uint32_t pc : region) {
+                if (hi(pc) & kImmediateBit) continue;
+                const std::uint32_t op = lo(pc) >> 25;
+                if (op == 0x24 || op == 0x25) jump_registers.insert((lo(pc) >> 11) & 15u);
+            }
+            std::set<std::uint32_t> found;
+            for (std::uint32_t pc : region) {
+                if (hi(pc) & kImmediateBit) continue;
+                const std::uint32_t w = lo(pc), op = w >> 25;
+                const unsigned it = (w >> 16) & 15u, is = (w >> 11) & 15u;
+                if (op == 0x08 && is == 0 && it != 0 && jump_registers.count(it)) {
+                    const std::uint32_t imm15 = ((w >> 10) & 0x7800u) | (w & 0x7FFu);
+                    found.insert((imm15 * 8u) & mask_);
+                }
+                if ((op == 0x21 || op == 0x25) && it != 0 && jump_registers.count(it)) found.insert((pc + 16u) & mask_);
+            }
+            for (std::uint32_t target : found) {
+                if (!targets.insert(target).second) continue;
+                if (std::find(fast.no_continue.begin(), fast.no_continue.end(), target) != fast.no_continue.end()) continue;
+                const std::vector<std::uint32_t> reach = ps2::vu::reachable(code_, mask_, target);
+                continue_targets_.push_back(target);
+                continue_keys_[target] = ps2::vu::program_key(code_, reach, target);
+                for (std::uint32_t pc : reach)
+                    if (region.insert(pc).second) grew = true;
+            }
+        }
+        std::sort(continue_targets_.begin(), continue_targets_.end());
+        pcs_.assign(region.begin(), region.end());
+    }
 
     std::uint32_t lo(std::uint32_t pc) const { return word(record_.image, pc); }
     std::uint32_t hi(std::uint32_t pc) const { return word(record_.image, pc + 4); }
@@ -812,6 +926,25 @@ private:
     // The jump-register dispatch. VU1 is unchanged. VU0 switches on the jump target: a static return site
     // continues compiled code (budget charged as for any entry), any other target takes the exact hand-off.
     std::string dispatch_text() {
+        if (profile_.unit == 1 && fast_ && !continue_targets_.empty()) {
+            // NX-2026-11-29-EQ: fast form. A target the program loaded itself goes on here when the
+            // runtime would start the program emitted for it (same key at that address): as a new
+            // program, the MAC and clip state is written back and the flag pipeline restarts from
+            // it, no branch or end is pending, and the budget is the full one, charged at the target.
+            // Every other target goes to the runtime, as in the default form.
+            std::string o = "dispatch:\n    switch (jpc) {\n";
+            for (std::uint32_t target : continue_targets_) {
+                o += std::format("    case {}u:\n        if (!gt4_vu1_fast_continue({}u, 0x{:016X}ull)) break;\n        ", target, target,
+                                 continue_keys_.at(target));
+                o += restart_sync_ + "fl = FlagPipe{}; fl.start(r); pend = false; pendj = false; ending = false; ";
+                o += "ctx.budget = gt4::vugen::kInterpreterInstructionBudget; ";
+                o += charge(target);
+                o += std::format("goto {};\n", label(target));
+            }
+            o += "    default: break;\n    }\n";
+            o += "    VUGEN_SYNC; ps2::vu::interpret(1, jpc); return RunStatus::Completed;\n";
+            return o;
+        }
         if (profile_.unit == 1) return "dispatch:\n    VUGEN_SYNC; ps2::vu::interpret(1, jpc); return RunStatus::Completed;\n";
         std::string o = "dispatch:\n    switch (jpc) {\n";
         for (std::uint32_t target : dispatch_targets_) {
@@ -949,6 +1082,11 @@ private:
         // from the incoming state and are written back at every exit (VUGEN_SYNC).
         if (mac_mode_ == MacMode::Observed) o += "    std::uint32_t last_mac = r.mac;\n    (void)last_mac;\n";
         o += "    std::uint32_t last_clip = r.clip;\n    (void)last_clip;\n";
+        // NX-2026-11-29-EQ: fast form: the local VF, ACC and budget declarations (localize_vf) go
+        // here, before the shadows that are read from them; the restart of a continued jump writes
+        // MAC and clip back as an exit does.
+        if (fast_ && fast_options().local_registers) o += "    VUGEN_VF_LOCALS;\n";
+        restart_sync_ = mac_mode_ == MacMode::Observed ? "r.mac = last_mac; r.clip = last_clip; " : "r.clip = last_clip; ";
         for (int reg : shadowed_) o += std::format("    v4u {} = vfix(vload({}));\n", reg == kAcc ? "nacc" : std::format("n{}", reg), reg == kAcc ? "r.acc" : std::format("r.vf[{}]", reg));
         o += "    VUGEN_LOCALS;\n";
         o += "    " + charge(record_.entry);
@@ -961,6 +1099,12 @@ private:
         if (profile_.unit == 0) replace_all(o, "qword(mem, ", "qword_vu0(mem, ");
         std::string exit_sync = "r.clip = last_clip; ";
         if (mac_mode_ == MacMode::Observed) exit_sync = "r.mac = last_mac; " + exit_sync;
+        if (fast_ && fast_options().local_registers) {
+            // NX-2026-11-29-EQ: the local VF registers, ACC and budget are written back before MAC and clip.
+            std::string vf_sync;
+            o = localize_vf(o, vf_sync);
+            exit_sync = vf_sync + exit_sync;
+        }
         return localize_vi(o, exit_sync);
     }
 
@@ -1092,10 +1236,13 @@ bool read_input_image(const fs::path &path, std::vector<std::uint8_t> &image, st
 
 namespace {
 bool g_flag_elision = true;
+FastOptions g_fast_options;  // NX-2026-11-29-EQ
 }
 
 void set_flag_elision(bool enabled) { g_flag_elision = enabled; }
 bool flag_elision() { return g_flag_elision; }
+void set_fast_options(const FastOptions &options) { g_fast_options = options; }
+const FastOptions &fast_options() { return g_fast_options; }
 
 std::string program_digest(const std::vector<std::uint8_t> &image, const std::vector<std::uint32_t> &reachable, std::uint32_t entry, bool flags_used, bool status_used,
                           const std::string &tag) {
@@ -1280,8 +1427,18 @@ bool prepare_fresh_output_directory(const fs::path &directory, std::string &erro
 }
 
 std::string emit_program_function(ProgramRecord &record) {
+    const ProgramRecord before = record;  // NX-2026-11-29-EQ: for the retry below
     FunctionGenerator generator(record);
-    return generator.run();
+    std::string text = generator.run();
+    // NX-2026-11-29-EQ: code added for continued jumps can hold what the emitter refuses (an
+    // interpreter exit after a branch, an end bit in a delay slot). The fast form is then emitted
+    // without continuations, so the fast table keeps one function for every default-form function.
+    if (record.refused && record.fast && !record.continue_targets.empty()) {
+        record = before;
+        FunctionGenerator again(record, false);
+        text = again.run();
+    }
+    return text;
 }
 
 std::string emit_generated_source(std::vector<ProgramRecord> &records, const std::string &name_space) {
@@ -1365,6 +1522,7 @@ std::string manifest_json(const std::vector<ProgramRecord> &records, const std::
     json += std::format("  \"generated_file\": \"{}\",\n  \"generated_sha256\": \"{}\",\n", json_escape(generated_file_name), generated_sha256);
     json += std::format("  \"generated_bytes\": {},\n  \"entry_count\": {},\n  \"function_count\": {},\n", input.generated_bytes, records.size(), functions);
     json += std::format("  \"flag_elision\": {},\n", flag_elision() ? "true" : "false");
+    if (fast_options().enabled) json += "  \"fast_form\": true,\n";  // NX-2026-11-29-EQ (absent in the default form)
     json += std::format("  \"entry_policy\": \"{}\",\n  \"programs_per_file\": {},\n", json_escape(input.entry_policy), input.programs_per_file);
     if (!input.parts.empty()) {
         json += "  \"generated_parts\": [\n";
@@ -1391,6 +1549,12 @@ std::string manifest_json(const std::vector<ProgramRecord> &records, const std::
                             record.mac_sites, record.mac_reader_sites);
         json += std::format("\"clip_writers\": {}, \"clip_sites\": {}, \"clip_reader_sites\": {}, ", record.clip_writers, record.clip_sites, record.clip_reader_sites);
         json += std::format("\"fallback_sites\": {}, \"upper_nop_sites\": {}, \"budget_heads\": {}, ", record.fallback_sites, record.upper_nop_sites, record.budget_heads);
+        if (fast_options().enabled) {
+            // NX-2026-11-29-EQ: fast form only.
+            json += std::format("\"fast\": {}, \"fast_instructions\": {}, \"continue_targets\": [", record.fast ? "true" : "false", record.fast_instructions);
+            for (std::size_t k = 0; k < record.continue_targets.size(); ++k) json += std::format("{}{}", k ? ", " : "", record.continue_targets[k]);
+            json += "], ";
+        }
         json += "\"exit_pcs\": [";
         for (std::size_t k = 0; k < record.exit_pcs.size(); ++k) json += std::format("{}{}", k ? ", " : "", record.exit_pcs[k]);
         json += "], ";

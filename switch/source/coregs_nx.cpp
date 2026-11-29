@@ -36,6 +36,9 @@ int gt4_switch_vu_active();
 extern int gt4_frameskip_n, gt4_frameskip_phase;
 extern unsigned gt4_fs_vu_frame;
 extern int gt4_fs_skip_draw; // native/hw_gs/backend_dk/writeback_dk.cpp
+// NX-2026-11-28-EE: defined in the block further down.
+extern int gt4_queue_spin_us;
+extern unsigned long long gt4_queue_spin_hits[2], gt4_queue_spin_sleeps[2];
 // NX-2026-11-27-CT: movie pictures straight to a GPU texture.
 extern int gt4_movie_gpu;          // native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_gs_movie_data;      // native/hw_gs/cpuref/cpuref_memory.cpp
@@ -163,6 +166,27 @@ void gs_thread_main(void *) {
   for (;;) {
     std::uint64_t tail = g_tail.load(std::memory_order_relaxed);
     if (tail == g_head.load(std::memory_order_acquire)) {
+      // NX-2026-11-28-EE: an empty queue used to send this thread straight into a condition
+      // wait: a system call here, and a lock and a notify (two more) in the producer for the
+      // very next packet. In a race the queue runs empty many times per frame, because the VU
+      // thread delivers in small pieces; run ED had this thread 9 to 14% of its time in such
+      // waits while it was the slowest stage. It has a core of its own, so it now looks for new
+      // work for gt4_queue_spin_us microseconds first and sleeps only when nothing came.
+      // `queuespin.off` next to the program restores the immediate sleep.
+      if (gt4_queue_spin_us > 0) {
+        const std::uint64_t spin_from = armGetSystemTick();
+        const std::uint64_t spin_ticks = armNsToTicks(static_cast<std::uint64_t>(gt4_queue_spin_us) * 1000ull);
+        bool work = false;
+        while (!(work = g_tail.load(std::memory_order_relaxed) != g_head.load(std::memory_order_acquire)) &&
+               armGetSystemTick() - spin_from < spin_ticks) {
+          __asm__ volatile("yield");
+        }
+        if (work) {
+          ++gt4_queue_spin_hits[0];
+          continue;
+        }
+        ++gt4_queue_spin_sleeps[0];
+      }
       std::unique_lock lock(g_ring_mutex);
       g_consumer_sleeping.store(true);
       // The timeout covers a wake-up sent between the test above and the wait.
@@ -458,6 +482,14 @@ unsigned gt4_fs_vu_frame = 0;  // vblank markers seen by the VU thread
 unsigned long long gt4_fs_vu_skipped = 0;  // VU1 program calls not run
 int gt4_vu_native = 1;  // NX-2026-11-28-DO: hand-written VU1 programs (runtime vu_micro.cpp); 0 with `vunative.off`
 int gt4_vu_native_27a8 = 1;  // NX-2026-11-28-EA: program 0x27a8 alone; 0 with `vunative27a8.off`
+int gt4_vu_native_top = 1;  // NX-2026-11-28-EC: entries 0x1b88 and 0x1c78; 0 with `vunativetop.off`
+int gt4_vu_native_clip = 1;  // NX-2026-11-29-EI: clipper of program 0x27a8 (tools/vu_recomp/src/vu1_native_clip.hpp); 0 with `vuclip.off`
+int gt4_vu_native_loops = 1;  // NX-2026-11-29-ER: the small vertex loops (tools/vu_recomp/src/vu1_native_loops.hpp); 0 with `vunativeloops.off`
+// NX-2026-11-28-EE: how long a thread with an empty input queue looks for new work before it
+// sleeps (GS thread: gs_thread_main; VU thread: runtime gs/queue.cpp, Ring::wait_for_work).
+// [0] GS thread, [1] VU thread: times work came while looking, times the thread went to sleep.
+int gt4_queue_spin_us = 300;
+unsigned long long gt4_queue_spin_hits[2] = {0, 0}, gt4_queue_spin_sleeps[2] = {0, 0};
 }
 
 extern "C" void gt4_switch_vu_forward(std::uint32_t type, std::uint32_t arg0, std::uint32_t arg1,

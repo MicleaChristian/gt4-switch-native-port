@@ -36,6 +36,14 @@ int main(int argc, char *argv[]) {
     gt4_nx_single_window = std::filesystem::exists(app_dir / "autostart", auto_error) ? 1 : 0;
   }
   const bool autostart = gt4_nx_single_window != 0;
+  // NX-2026-11-29-EN: the game starts at once by default (the long run, as X in the launcher);
+  // an empty file `launcher` next to the program shows the launcher menu first instead. The
+  // launcher comes back when the run ends.
+  bool start_now = false;
+  {
+    std::error_code launcher_error;
+    start_now = !autostart && !std::filesystem::exists(app_dir / "launcher", launcher_error);
+  }
   gt4::switch_app::present_init(settings);
   gt4::switch_app::pad_init();
   gt4::switch_app::audio_init(settings);
@@ -63,6 +71,14 @@ int main(int argc, char *argv[]) {
     }
     // NX-2026-11-27-CL: back to the usual launcher, with its console.
     gt4_nx_single_window = 0;
+    gt4::switch_app::present_init(settings);
+  }
+
+  // NX-2026-11-29-EN: start without the launcher (same steps as X below).
+  if (start_now && (status == RuntimeStatus::Ready || status == RuntimeStatus::Ran)) {
+    gt4::switch_app::present_shutdown();
+    const int rc = gt4::switch_app::runtime_boot_game(iso, app_dir, 0, runtime_message);
+    status = (rc == 0) ? RuntimeStatus::Ready : RuntimeStatus::Failed;
     gt4::switch_app::present_init(settings);
   }
 

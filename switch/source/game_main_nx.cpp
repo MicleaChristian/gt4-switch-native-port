@@ -40,6 +40,12 @@ extern int gt4_page_write;        // NX-2026-11-27-DG: native/hw_gs/backend_dk/w
 extern int gt4_frameskip_n, gt4_frameskip_phase;  // NX-2026-11-27-DN: switch/source/coregs_nx.cpp
 extern int gt4_vu_native;         // NX-2026-11-28-DO: switch/source/coregs_nx.cpp
 extern int gt4_vu_native_27a8;    // NX-2026-11-28-EA: switch/source/coregs_nx.cpp
+extern int gt4_vu_native_top;     // NX-2026-11-28-EC: switch/source/coregs_nx.cpp
+extern int gt4_vu_native_clip;    // NX-2026-11-29-EI: switch/source/coregs_nx.cpp
+extern int gt4_vu_native_loops;   // NX-2026-11-29-ER: switch/source/coregs_nx.cpp
+extern int gt4_upload_same;       // NX-2026-11-29-EK: native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_queue_spin_us;     // NX-2026-11-28-EE: switch/source/coregs_nx.cpp
+extern int gt4_log_async;         // NX-2026-11-28-EG: switch/source/perf_nx.cpp
 extern int gt4_gpu_eager;         // NX-2026-11-28-DP: native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_clut_exact_read;   // NX-2026-11-28-DS: native/hw_gs/frontend/hw_front_end.cpp
 extern int gt4_dirty_trim, gt4_tr_on;  // NX-2026-11-28-DS: native/hw_gs/backend_dk/writeback_dk.cpp
@@ -338,12 +344,13 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
   g_last_app_dir = app;
   // stderr -> stderr.log next to the NRO (CoreGS / WritebackDk / donor diagnostics).
   {
-    const std::string app_flag = app + "/depth_on";
-    const char *candidates[] = {app_flag.c_str(), "depth_on", "sdmc:/switch/gt4recomp/depth_on"};
-    g_log_tag = "_depth_off";
+    // NX-2026-11-29-EN: depth is on unless a `depth_off` file exists (writeback_dk.cpp).
+    const std::string app_flag = app + "/depth_off";
+    const char *candidates[] = {app_flag.c_str(), "depth_off", "sdmc:/switch/gt4recomp/depth_off"};
+    g_log_tag = "_depth_on";
     for (const char *path : candidates) {
       if (file_readable(path)) {
-        g_log_tag = "_depth_on";
+        g_log_tag = "_depth_off";
         break;
       }
     }
@@ -354,6 +361,35 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     // NX-2026-11-27-CQ: on an `autostart` run stderr is buffered (64 KiB) instead. Test for runs
     // CK to CP under Eden, which died at an ordinary stderr write after the boot markers.
     if (gt4_nx_single_window) std::setvbuf(stderr, nullptr, _IOFBF, 1u << 16);
+    // NX-2026-11-28-EG: buffered, and written to the card by a thread of its own. Unbuffered,
+    // every line was a write to the SD card from the thread that printed it, and each report
+    // window (60 guest frames) prints about fifteen lines from the GS and main threads: run EF
+    // had one frame of 90 to 140 ms in every window while the 95th percentile was 37 ms. The
+    // user saw it as a periodic lag spike. The perf and sys logs were flushed per window too.
+    // An empty file `logsync.on` restores the unbuffered log (for a crash: the last lines are
+    // then on the card).
+    if (std::filesystem::exists(std::filesystem::path(app) / "logsync.on")) {
+      gt4_log_async = 0;
+      std::fprintf(stderr, "[gt4-switch] logsync.on found: every log line is written to the card at once\n");
+    } else {
+      static char stderr_buffer[1u << 18];
+      std::setvbuf(stderr, stderr_buffer, _IOFBF, sizeof stderr_buffer);
+      static Thread log_thread;
+      const auto log_main = [](void *) {
+        for (;;) {
+          svcSleepThread(1'500'000'000ull);
+          std::fflush(stderr);
+          gt4::perf::flush_logs();
+        }
+      };
+      if (R_SUCCEEDED(threadCreate(&log_thread, log_main, nullptr, nullptr, 0x8000, 0x3B, -2)) &&
+          R_SUCCEEDED(threadStart(&log_thread))) {
+        std::fprintf(stderr, "[gt4-switch] logs are written by a background thread every 1.5 s\n");
+      } else {
+        gt4_log_async = 0;
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+      }
+    }
   }
   gt4::perf::open_log(app.c_str(), g_log_tag.c_str());
   // NX-2026-11-27-CC: measuring switch for the video decoder (private/switch-ipu-runtime/ipu.cpp).
@@ -441,6 +477,38 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
   if (std::filesystem::exists(std::filesystem::path(app) / "vunative27a8.off")) {
     gt4_vu_native_27a8 = 0;
     std::fprintf(stderr, "[gt4-switch] vunative27a8.off found: VU1 program 0x27a8 runs translated\n");
+  }
+  // NX-2026-11-28-EC: hand-written VU1 entries 0x1b88 and 0x1c78 (tools/vu_recomp/src/vu1_native_27a8.hpp).
+  if (std::filesystem::exists(std::filesystem::path(app) / "vunativetop.off")) {
+    gt4_vu_native_top = 0;
+    std::fprintf(stderr, "[gt4-switch] vunativetop.off found: VU1 entries 0x1b88 and 0x1c78 run translated\n");
+  }
+  // NX-2026-11-29-EI: hand-written clipper of VU1 program 0x27a8 (tools/vu_recomp/src/vu1_native_clip.hpp).
+  if (std::filesystem::exists(std::filesystem::path(app) / "vuclip.off")) {
+    gt4_vu_native_clip = 0;
+    std::fprintf(stderr, "[gt4-switch] vuclip.off found: the clipper of VU1 program 0x27a8 runs translated\n");
+  }
+  // NX-2026-11-29-ER: hand-written small VU1 vertex loops 0x10a8, 0x0418, 0x0b48, 0x1508, 0x1058,
+  // 0x0b08 and 0x03d8 (tools/vu_recomp/src/vu1_native_loops.hpp).
+  if (std::filesystem::exists(std::filesystem::path(app) / "vunativeloops.off")) {
+    gt4_vu_native_loops = 0;
+    std::fprintf(stderr, "[gt4-switch] vunativeloops.off found: the small VU1 vertex loops run translated\n");
+  }
+  // NX-2026-11-29-EK: identical re-uploads into GS memory are dropped (WritebackDk::upload_unchanged).
+  if (std::filesystem::exists(std::filesystem::path(app) / "upsame.off")) {
+    gt4_upload_same = 0;
+    std::fprintf(stderr, "[gt4-switch] upsame.off found: every upload is written to GS memory\n");
+  }
+  // NX-2026-11-29-EL: off by default since run EK (it cost more than it saved); `upsame.on` turns it on.
+  if (std::filesystem::exists(std::filesystem::path(app) / "upsame.on") &&
+      !std::filesystem::exists(std::filesystem::path(app) / "upsame.off")) {
+    gt4_upload_same = 1;
+    std::fprintf(stderr, "[gt4-switch] upsame.on found: identical re-uploads are dropped\n");
+  }
+  // NX-2026-11-28-EE: `queuespin.off`: a thread with an empty input queue sleeps at once.
+  if (std::filesystem::exists(std::filesystem::path(app) / "queuespin.off")) {
+    gt4_queue_spin_us = 0;
+    std::fprintf(stderr, "[gt4-switch] queuespin.off found: threads sleep as soon as their queue is empty\n");
   }
   // NX-2026-11-27-DN: frame skip experiment (switch/source/coregs_nx.cpp, g_fs_gs_frame).
   for (int n = 4; n >= 2; --n) {

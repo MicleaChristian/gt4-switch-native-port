@@ -7,6 +7,18 @@
 
 #include "hw_gs_types.hpp"
 
+// NX-2026-11-29-EK: identical re-uploads. When set (the Switch GPU backend sets both, see
+// backend_dk/hw_gs_backend_dk.cpp), `same` is asked before a complete upload is handed to the sink
+// and returns 1 when the upload would write exactly what local memory already holds and no
+// drawer keeps newer pixels there; the sink is then not called. `done` is told about every
+// complete upload the sink did write.
+extern "C" {
+int (*gt4_gs_upload_same_hook)(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                               const unsigned char *data, size_t bytes) = nullptr;
+void (*gt4_gs_upload_done_hook)(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                                const unsigned char *data, size_t bytes) = nullptr;
+}
+
 namespace hwgs {
 
 size_t HostToLocalByteCount(uint32_t rrw, uint32_t rrh, uint32_t bitsPerPixel) {
@@ -188,8 +200,18 @@ void TransferUnit::CommitFrom(const uint8_t* data, size_t byteCount, bool comple
     if (hooks_.beforeUpload) {
         hooks_.beforeUpload(commit);
     }
+    // NX-2026-11-29-EK: see gt4_gs_upload_same_hook (after the batch flush above, so pixels a
+    // pending batch draws there count as newer than local memory).
+    const bool same = gt4_gs_upload_same_hook && !commit.partial &&
+                      gt4_gs_upload_same_hook(commit.dbp, commit.dbw, commit.dpsm, commit.dsax, commit.dsay, commit.rrw, commit.rrh,
+                                              data, byteCount);
+    if (!same) {
     sink_.InvalidateDestination(commit);
     sink_.CommitUpload(commit, data, byteCount);
+    if (gt4_gs_upload_done_hook && !commit.partial)
+        gt4_gs_upload_done_hook(commit.dbp, commit.dbw, commit.dpsm, commit.dsax, commit.dsay, commit.rrw, commit.rrh, data,
+                                byteCount);
+    }
     if (hooks_.afterUpload) {
         hooks_.afterUpload(commit);
     }

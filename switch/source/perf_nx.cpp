@@ -61,6 +61,16 @@ double ticks_to_ms(std::uint64_t ticks) {
 #endif
 }
 
+}  // namespace
+}  // namespace gt4::perf
+// NX-2026-11-28-EG: 1 = the logs are buffered and a background thread writes them to the card
+// (switch/source/game_main_nx.cpp); 0 = every window flushes them itself, as before.
+extern "C" {
+int gt4_log_async = 1;
+}
+namespace gt4::perf {
+namespace {
+
 thread_local int t_stack[kMaxDepth];
 thread_local int t_depth = 0;
 thread_local std::uint64_t t_segment_start = 0;
@@ -68,6 +78,11 @@ thread_local std::uint64_t t_segment_start = 0;
 // NX-2026-11-27-BA: atomic, the GS thread adds to its slots while the main thread reads them.
 std::atomic<std::uint64_t> g_slots[kSlotCount];
 std::atomic<std::uint64_t> g_gs_busy{0};
+// NX-2026-11-29-EK: g_gs_busy is now the running total (only the GS thread writes it, with a plain
+// store); the report takes the difference to the total it saw last. The atomic add on every GS
+// command was about 1% of the GS thread (run EJ, race).
+std::uint64_t g_gs_busy_total = 0;  // GS thread only
+std::uint64_t g_gs_busy_seen = 0;   // reporting thread only
 FILE *g_log = nullptr;
 std::string g_app_dir;
 std::string g_log_tag;
@@ -157,7 +172,9 @@ void sys_report(std::uint64_t guest_frame, std::uint64_t window_ticks, float wor
   const double wt = window_ticks > 0 ? static_cast<double>(window_ticks) : 1.0;
   const double main_pct = 100.0 * static_cast<double>(tt - g_sys.thread_ticks) / wt;
   const double idle_pct = 100.0 * static_cast<double>(it - g_sys.idle_ticks) / wt;
-  const double gs_pct = 100.0 * static_cast<double>(g_gs_busy.exchange(0)) / wt;
+  const std::uint64_t gs_busy_now = g_gs_busy.load(std::memory_order_relaxed);  // NX-2026-11-29-EK
+  const double gs_pct = 100.0 * static_cast<double>(gs_busy_now - g_gs_busy_seen) / wt;
+  g_gs_busy_seen = gs_busy_now;
   g_sys.thread_ticks = tt;
   g_sys.idle_ticks = it;
 
@@ -209,7 +226,7 @@ void sys_report(std::uint64_t guest_frame, std::uint64_t window_ticks, float wor
                   static_cast<double>(dd) / f, static_cast<double>(sc) / f,
                   static_cast<double>(armTicksToNs(st)) / 1.0e6 / f);
     std::fprintf(stderr, "%s\n", ee_line);
-    if (!g_sys.log && !g_app_dir.empty()) g_sys.log = std::fopen((g_app_dir + "/sys" + g_log_tag + ".log").c_str(), "wb");
+    if (!g_sys.log && !g_app_dir.empty()) { g_sys.log = std::fopen((g_app_dir + "/sys" + g_log_tag + ".log").c_str(), "wb"); if (g_sys.log && gt4_log_async) std::setvbuf(g_sys.log, nullptr, _IOFBF, 1u << 15); } // NX-2026-11-28-EG: buffered
     if (g_sys.log) std::fprintf(g_sys.log, "%s\n", ee_line);
 
     {
@@ -320,10 +337,10 @@ void sys_report(std::uint64_t guest_frame, std::uint64_t window_ticks, float wor
     n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %s=%.1f", kSlotNames[order[i]],
                        ticks_to_ms(worst_slots[order[i]]));
   std::fprintf(stderr, "%s\n", line);
-  if (!g_sys.log && !g_app_dir.empty()) g_sys.log = std::fopen((g_app_dir + "/sys" + g_log_tag + ".log").c_str(), "wb");
+  if (!g_sys.log && !g_app_dir.empty()) { g_sys.log = std::fopen((g_app_dir + "/sys" + g_log_tag + ".log").c_str(), "wb"); if (g_sys.log && gt4_log_async) std::setvbuf(g_sys.log, nullptr, _IOFBF, 1u << 15); } // NX-2026-11-28-EG: buffered
   if (g_sys.log) {
     std::fprintf(g_sys.log, "%s\n", line);
-    std::fflush(g_sys.log);
+    if (!gt4_log_async) std::fflush(g_sys.log); // NX-2026-11-28-EG
   }
 }
 #endif
@@ -413,7 +430,10 @@ void scope_end() {
   t_segment_start = now;
 }
 
-void note_gs_thread_busy(std::uint64_t ticks) { g_gs_busy.fetch_add(ticks, std::memory_order_relaxed); }
+void note_gs_thread_busy(std::uint64_t ticks) {
+  g_gs_busy_total += ticks;  // NX-2026-11-29-EK: see g_gs_busy_total
+  g_gs_busy.store(g_gs_busy_total, std::memory_order_relaxed);
+}
 
 void note_present_size(int width, int height) {
   if (width > 0) g_present_w = static_cast<std::uint32_t>(width);
@@ -426,6 +446,7 @@ void open_log(const char *app_dir, const char *tag) {
   g_app_dir = app_dir;
   g_log_tag = tag ? tag : "";
   g_log = std::fopen((g_app_dir + "/perf" + g_log_tag + ".log").c_str(), "wb");
+  if (g_log && gt4_log_async) std::setvbuf(g_log, nullptr, _IOFBF, 1u << 15); // NX-2026-11-28-EG: no write of its own between two flushes
   if (!g_log) return;
   std::fprintf(g_log,
                "# GT4Recomp Switch perf.log, one line every %llu guest frames.\n"
@@ -451,6 +472,14 @@ void close_log() {
   if (g_log && !g_app_dir.empty()) write_summary();
   if (g_log) std::fclose(g_log);
   g_log = nullptr;
+}
+
+// NX-2026-11-28-EG
+void flush_logs() {
+  if (g_log) std::fflush(g_log);
+#if defined(__SWITCH__)
+  if (g_sys.log) std::fflush(g_sys.log);
+#endif
 }
 
 namespace {
@@ -550,7 +579,7 @@ void on_vblank(std::uint64_t guest_frame, std::uint64_t vu1_interpreted_calls, c
   std::fprintf(g_log, " %.2f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %u %u %llu %d\n", other, interp_calls,
                aot_calls, aot_hit, gif_kib, draws, batches, fallbacks, tex_hits, flushes, ex.present_w, ex.present_h,
                static_cast<unsigned long long>(ex.vu1_identity_rejects), ex.coregs ? 1 : 0);
-  std::fflush(g_log);
+  if (!gt4_log_async) std::fflush(g_log); // NX-2026-11-28-EG
 
   // Short mirror so stderr.log alone is enough: the four largest slots of this window.
   int top[kSlotCount];
@@ -560,7 +589,7 @@ void on_vblank(std::uint64_t guest_frame, std::uint64_t vu1_interpreted_calls, c
                static_cast<unsigned long long>(guest_frame), fps, wall, fp95, other);
   for (int i = 0; i < 4; ++i) std::fprintf(stderr, " %s=%.1f", kSlotNames[top[i]], slot_ms[top[i]]);
   std::fprintf(stderr, " fallback_pf=%.0f coregs=%d\n", fallbacks, ex.coregs ? 1 : 0);
-  std::fflush(stderr);
+  if (!gt4_log_async) std::fflush(stderr); // NX-2026-11-28-EG
 
   g_session.lines++;
   g_session.fps_sum += fps;
@@ -605,6 +634,11 @@ struct ProfThread {
   std::uint32_t *hist = nullptr;
   std::uint64_t total = 0, outside = 0, failed = 0;
   std::uint64_t in_svc = 0; // NX-2026-11-27-CS: samples taken inside a system call
+  // NX-2026-11-28-EF: the same samples by system call number (the immediate of `svc #n`). The
+  // redirect to the link register above still lands in the libnx stubs, so the profile names a
+  // neighbouring stub and not the call (run EE: "svcArbitrateUnlock" 14% of the main thread).
+  // Printed per dump as `[prof-svc]` in stderr: number:samples, largest first.
+  std::uint32_t svc_hist[128] = {};
 };
 
 ProfThread g_prof_threads[kProfThreads];
@@ -633,6 +667,26 @@ void prof_dump() {
       for (std::size_t b = 0; b < kProfBuckets; ++b) {
         if (t.hist[b] >= 2u) std::fprintf(f, "%s %zx %u\n", t.name, b * 64u, t.hist[b]);
       }
+    }
+    {
+      // NX-2026-11-28-EF: system calls of this thread in the window, as a share of its samples.
+      // Numbers as in the Switch kernel: 0b SleepThread, 18 WaitSynchronization, 1a ArbitrateLock,
+      // 1b ArbitrateUnlock, 1c WaitProcessWideKeyAtomic, 1d SignalProcessWideKey, 21 SendSyncRequest
+      // (calls into services, the GPU driver among them), 29 GetInfo, 32 SetThreadActivity.
+      char line[512];
+      int at = std::snprintf(line, sizeof line, "[prof-svc] %s samples=%llu in_svc=%llu:", t.name,
+                             static_cast<unsigned long long>(t.total), static_cast<unsigned long long>(t.in_svc));
+      for (int rank = 0; rank < 8 && at > 0 && at < static_cast<int>(sizeof line) - 24; ++rank) {
+        int best = -1;
+        for (int k = 0; k < 128; ++k)
+          if (t.svc_hist[k] != 0u && (best < 0 || t.svc_hist[k] > t.svc_hist[best])) best = k;
+        if (best < 0) break;
+        at += std::snprintf(line + at, sizeof line - static_cast<std::size_t>(at), " %02x:%u", best, t.svc_hist[best]);
+        t.svc_hist[best] = 0u;
+      }
+      std::fprintf(stderr, "%s\n", line);
+      std::memset(t.svc_hist, 0, sizeof t.svc_hist);
+      t.in_svc = 0;
     }
     std::memset(t.hist, 0, kProfBuckets * sizeof(std::uint32_t));
     t.total = t.outside = t.failed = 0;
@@ -670,9 +724,19 @@ void prof_thread_main(void *) {
       if (pc - base >= 4u && pc - base < kProfBuckets * 64u) {
         std::uint32_t insn;
         std::memcpy(&insn, reinterpret_cast<const void *>(pc - 4u), 4);
-        if ((insn & 0xFFE0001Fu) == 0xD4000001u && ctx.lr >= 4u) {
+        // NX-2026-11-28-EG: run EF counted 7 samples in 14511 this way while 11% of them lay in
+        // the stubs' buckets: the context of a thread inside the kernel holds the address of
+        // the `svc` instruction itself. Both places are tested now; a sample at the instruction
+        // stays in the stub's bucket (the link register is the stub's caller only after it).
+        std::uint32_t insn_at;
+        std::memcpy(&insn_at, reinterpret_cast<const void *>(pc), 4);
+        if ((insn_at & 0xFFE0001Fu) == 0xD4000001u) {
+          ++t.in_svc;
+          ++t.svc_hist[(insn_at >> 5) & 127u];
+        } else if ((insn & 0xFFE0001Fu) == 0xD4000001u && ctx.lr >= 4u) {
           pc = ctx.lr - 4u;
           ++t.in_svc;
+          ++t.svc_hist[(insn >> 5) & 127u]; // NX-2026-11-28-EF
         }
       }
       const std::uint64_t off = pc - base;

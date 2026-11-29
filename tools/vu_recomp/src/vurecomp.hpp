@@ -42,6 +42,37 @@ void set_flag_elision(bool enabled);
 bool flag_elision();
 constexpr std::uint32_t kCodeMask = 16383u;
 
+// NX-2026-11-29-EQ: fast form of the VU1 programs (option --fast). The same operations in the
+// same order as the default form, so every value is the default form's value bit for bit, with
+// three differences in how the state is kept:
+//   - the VF registers, ACC and the step budget live in local variables, read from Vu0Regs and
+//     RunContext at the start and written back at every exit (and VF fs before an EFU
+//     instruction, which reads it from Vu0Regs);
+//   - a jump to a register (JR, JALR) whose target is a constant the program itself loads
+//     (IADDIU from VI0, or a BAL/JALR link) goes on inside the function when the runtime confirms
+//     that the program it would start there is the one emitted for that address
+//     (gt4_vu1_fast_continue in vu_recomp_contract.hpp); the code reachable from those targets
+//     is added to the function, and the flag pipeline and budget restart there as they do in a
+//     new program;
+//   - programs listed in plain_keys are emitted in the default form (a later patch edits them).
+// Off by default: the default output stays byte-identical. VU1 only.
+// Measured (2026-11-29, PC, tools/emu-debug/vu1replay with VU1CHAIN=1 VU1FAST=1 on the race capture
+// eb): identical to the default-form chain on all 807 records, but not faster: 0.89x over all
+// records. The small loops (0x10a8, 0x0b48, 0x1058) are within 3% either way; the programs with
+// continued jumps (0x2c38, 0x2ca8, 0x2ad8, 0x2440 and the like) are 15-33% slower, also with the
+// registers left in Vu0Regs (--fast-keep-registers): the continued code runs inside the largest
+// function instead of the small one emitted for its own entry. Vector locals for the registers
+// add a raw copy of every register next to its fixed copy and spill on AArch64 as well. Kept for
+// a console check; not in the Switch build.
+struct FastOptions {
+    bool enabled = false;
+    std::vector<std::uint64_t> plain_keys;    // emitted in the default form
+    std::vector<std::uint32_t> no_continue;   // jump targets always left to the runtime
+    bool local_registers = true;              // false: VF, ACC and budget stay in Vu0Regs (continuations only)
+};
+void set_fast_options(const FastOptions &options);
+const FastOptions &fast_options();
+
 // Mirrors the donor interpreter's scan_flags over the whole image: when any
 // status or MAC reader (lower 0x14-0x18, 0x1A, 0x1B) exists anywhere in the 16 KiB
 // image, every flag-setting instruction writes MAC and status. This is image-wide,
@@ -87,6 +118,9 @@ struct ProgramRecord {
     std::size_t upper_nop_sites = 0; // unknown upper encodings emitted as the donor no-op
     std::vector<std::uint32_t> exit_pcs;
     std::size_t budget_heads = 0;    // backward-transfer targets that charge the budget
+    bool fast = false;                // NX-2026-11-29-EQ: emitted in the fast form (FastOptions)
+    std::vector<std::uint32_t> continue_targets;  // fast form: jump targets continued inside the function
+    std::size_t fast_instructions = 0;  // fast form: instructions in the function, with the continued code
     bool refused = false;
     std::string refusal;             // reason when refused
     std::string function_name;       // empty when refused

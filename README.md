@@ -30,7 +30,7 @@ game's draw requests go to the Switch GPU directly instead of passing through an
 | Stage | PS2 part replaced | Native replacement | State |
 |---|---|---|---|
 | 1 | IPU video decoder (menu and intro videos) | MPEG-2 decoder on its own CPU core, pictures sent straight to a GPU texture | Done, in release 0.3.0 |
-| 2 | VU1 vertex programs and the GS | Native renderer: the game's models and draw lists drawn directly with deko3d | In progress: 2 of 102 VU1 programs have native code (0.3.0) |
+| 2 | VU1 vertex programs and the GS | Native renderer: the game's models and draw lists drawn directly with deko3d | In progress: 4 of 102 VU1 programs have native code (2 in 0.3.0, 4 in the current development builds) |
 | 3 | Remaining PS2 services (sound, timing, disc) | Native versions, only where measurements show a need | Not started |
 
 Long term, recompiled game code is to be replaced by decompiled, readable source where that is practical.
@@ -40,11 +40,11 @@ Long term, recompiled game code is to be replaced by decompiled, readable source
 How much of the emulated VU1 and GS work has a native replacement. An item counts only when a build that contains
 it has run on a console; "released" means it is in a published release.
 
-![VU1 programs](https://img.shields.io/badge/VU1%20programs%20native-2%20%2F%20102-d29922?style=for-the-badge)
+![VU1 programs](https://img.shields.io/badge/VU1%20programs%20native-4%20%2F%20102-d29922?style=for-the-badge)
 ![GS workloads](https://img.shields.io/badge/GS%20workloads%20native-1%20%2F%209-d29922?style=for-the-badge)
 
 ```
-VU1 programs   [#.......................................]    2 / 102    2%
+VU1 programs   [##......................................]    4 / 102    4%
 GS workloads   [####....................................]    1 / 9     11%
 ```
 
@@ -57,13 +57,15 @@ captured from the console, before it goes into a build.
 | VU1 | Count |
 |---|---|
 | Entry points known | 102 |
-| Role mapped (what it draws) | 2 |
-| Native code | 2 |
+| Role mapped (what it draws) | 4 |
+| Native code | 4 |
 
-| Program | Role | Native since | Calls handled natively (console run, build EA) |
+| Program | Role | Native since | Calls handled natively (console run, build EJ) |
 |---|---|---|---|
-| `0x2058` | Textured triangle strips, no clipping | 0.3.0 | 191,983 of 191,983 |
-| `0x27a8` | Textured triangle strips with clipping | 0.3.0 | 1,061,481 of 1,326,593 (80%); calls that really need clipping still run the translated program |
+| `0x2058` | Textured triangle strips, no clipping | 0.3.0 | all |
+| `0x1b88` | `0x2058` entered through a four-instruction prologue (VIF TOP) | development builds | 454,510 of 454,510 |
+| `0x27a8` | Textured triangle strips with clipping | 0.3.0 (80% of calls); all calls in development builds | 2,147,033 of 2,147,037; the 4 left had a value that is not a finite number. The clipper (code at `0x2E08`, a subroutine of this program, not an entry point) is native too |
+| `0x1c78` | `0x27a8` entered through the same prologue | development builds | 570,747 of 570,748 |
 
 The vertex transform still runs on the CPU and its output still goes through the GS model. Moving it to the GPU
 is part of the GS work below.
@@ -108,6 +110,39 @@ Measured on a first-model Switch, handheld, stock clock, build `NX-2026-11-28-EA
 
 What still limits a race: all three worker threads are close to full at about 25 FPS (game code, VU1, graphics), so
 60 FPS needs roughly a 2.5 times cut on each. That is the case for the native renderer of stage 2.
+
+### Road to 60 FPS
+
+60 FPS leaves 16.7 ms per frame on each thread. The table is the state in a race at about 25 FPS (build
+`NX-2026-11-28-EA`, stock clock) and what is expected of each part. The "after" column is an estimate, not a
+measurement.
+
+| Part | Today | After VU1 and GS are native |
+|---|---|---|
+| VU1 thread | Full | Nearly gone: the vertex transform moves to the GPU |
+| Graphics thread | Over 90% busy, mostly imitating GS memory (uploads, palette decode, write-backs) | Mostly gone |
+| GPU | 47 to 84% busy at 20 FPS, much of it write-back and re-upload traffic | Expected to fit; not proven |
+| Main thread (game logic, physics, AI) | 80 to 87% busy, about 30 ms per frame | Becomes the limit. Building PS2 draw packets goes away; the translated game code with its exact software floating point stays |
+
+**Rewriting VU1 and the GS is not enough on its own.** It is expected to bring a race to somewhere around 35 to 50
+FPS, with the main thread as the new limit. A locked 60 at the stock clock also needs the game code itself to get
+about twice as fast. Menus are expected to reach 60 from the graphics work alone.
+
+Work in order, largest expected win first:
+
+| # | Work | Wins | Size |
+|---|---|---|---|
+| 1 | Native renderer for cars and track (GS workloads 4 and 5), vertex transform on the GPU | Frees most of the VU1 and graphics threads and part of the main thread in races and car select. The largest single step | Large |
+| 2 | Game code built with link-time and profile-guided optimisation | Main thread; 28% less game-code time was measured on the PC build | Small |
+| 3 | Hottest game functions rewritten natively, and a cheaper floating point path for the physics code | Main thread; needed for the last stretch to 60 | Large, done function by function |
+| 4 | Remaining 3D workloads native: sky, shadows and reflections, effects (GS workloads 6 to 8) | Removes the last write-backs in a race and the car select stalls | Medium |
+| 5 | Work moved off the main thread to idle cores (sound, disc, the game's own helper threads) | Main thread, a few ms per frame | Medium |
+| 6 | Menus, HUD and screen effects native (GS workloads 2, 3 and 9) | Little speed; lets the GS model be removed completely | Medium |
+| 7 | Remaining small VU1 programs | Little once step 1 is done; needed to remove the VU1 code completely | Small each |
+
+Step 2 is cheap and independent, so it is worth doing first even though step 1 is the bigger win. Until step 1
+lands, native versions of the hot VU1 programs (the clipping path of `0x27a8` next) keep paying off, but that work is
+replaced by step 1.
 
 > [!IMPORTANT]
 > **You need your own original copy of the game.** This project does not include or distribute Gran Turismo 4. To

@@ -41,6 +41,13 @@
 #include <arm_neon.h>  // NX-2026-11-27-DD: mac_of_result
 #endif
 
+// NX-2026-11-29-EQ: called by programs emitted in the fast form (gt4_vu_recomp --fast) at a jump
+// to a register whose target they continue inside the function. True when the runtime would start
+// the program with this key at `pc` (the same code, checked against the live VU1 image) and that
+// target may be continued (it has no hand-written program and no capture is running). The runtime
+// (vu_micro.cpp) and each harness that links fast-form programs define it.
+extern "C" bool gt4_vu1_fast_continue(std::uint32_t pc, std::uint64_t key);
+
 namespace gt4::vugen {
 
 enum class RunStatus : std::uint32_t {
@@ -55,6 +62,15 @@ struct RunContext {
     // caller (runtime overlay) sets it; VU1 programs never call it.
     void (*exact_run)(std::uint32_t pc) = nullptr;
 };
+
+// NX-2026-11-29-EQ: the fast form keeps registers as vectors: vput is its register write, as_reg
+// the Reg128 copy for an argument that takes one (clip_result, mac_of_result, flags).
+inline void vput(ps2::vuops::v4u &to, ps2::vuops::v4u value) { to = value; }
+inline ps2::Reg128 as_reg(ps2::vuops::v4u value) {
+    ps2::Reg128 r;
+    std::memcpy(&r, &value, 16);
+    return r;
+}
 
 // VU0 data memory is 4 KiB: qword index masked to 256 qwords (donor unit_of(0): data_qwords - 1).
 inline std::uint8_t *qword_vu0(std::uint8_t *memory, std::uint32_t index) { return memory + (index & 255u) * 16u; }

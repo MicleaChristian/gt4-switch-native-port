@@ -7,6 +7,8 @@
 #include "platform/paths.hpp"
 
 #include <algorithm>
+#include <array> // NX-2026-11-29-EM
+#include <bit>   // NX-2026-11-29-EM
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -103,6 +105,8 @@ MovieGpu g;
 extern "C" {
 int gt4_movie_gpu = 1; // read by the main thread; cleared by the GS thread on a mismatch
 extern int gt4_gs_movie_data;
+extern int gt4_upload_same;                         // NX-2026-11-29-EK: defined with WritebackDk::upload_unchanged
+extern unsigned long long gt4_upload_same_stats[7]; // NX-2026-11-29-EK
 extern int (*gt4_gs_movie_commit_hook)(int flagged, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y,
                                        unsigned w, unsigned h);
 
@@ -291,6 +295,9 @@ int gt4_dirty_trim = 1;
 // NX-2026-11-28-DV: early read-back of narrow targets, see prefetch_narrow. 0 with `rbearly.off`.
 int gt4_rb_early = 1;
 extern unsigned long long gt4_upload_pixels[3]; // NX-2026-11-28-DX: native/hw_gs/memory/hw_memory.cpp
+// NX-2026-11-28-EE: switch/source/coregs_nx.cpp
+extern int gt4_queue_spin_us;
+extern unsigned long long gt4_queue_spin_hits[2], gt4_queue_spin_sleeps[2];
 unsigned long long gt4_rb_early_copies = 0, gt4_rb_early_hits = 0, gt4_rb_early_misses = 0;
 unsigned long long gt4_dirty_trims = 0, gt4_dirty_trim_flushes = 0;
 }
@@ -387,12 +394,20 @@ std::uint64_t g_spin_ticks = 0;
 std::uint32_t g_superseded = 0; // NX-2026-11-27-BN: pending write-backs dropped under a full cover (per window)
 struct ProfScope {
   std::uint64_t &acc;
+#if defined(__SWITCH__)
+  // NX-2026-11-29-EK: the CPU's tick counter instead of steady_clock (a library call to the
+  // kernel's clock each time; std::chrono::steady_clock::now was 1.1% of the GS thread in run EJ).
+  std::uint64_t t0 = armGetSystemTick();
+  explicit ProfScope(std::uint64_t &a) : acc(a) {}
+  ~ProfScope() { acc += armTicksToNs(armGetSystemTick() - t0); }
+#else
   std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
   explicit ProfScope(std::uint64_t &a) : acc(a) {}
   ~ProfScope() {
     acc += static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
   }
+#endif
 };
 
 const char *const kRejectNames[static_cast<int>(Reject::Count)] = {
@@ -940,25 +955,38 @@ struct VertexSetup {
   uint32_t z_max = 0;
 };
 
+// NX-2026-11-29-EM: n / 255.f for every byte value, computed by the same division, so make_vert
+// stores the same floats without five divisions per vertex (expand_prims and make_vert were 5% of
+// the GS thread in run EK).
+const std::array<float, 256> &by_255() {
+  static const std::array<float, 256> table = [] {
+    std::array<float, 256> t{};
+    for (int n = 0; n < 256; ++n) t[static_cast<std::size_t>(n)] = static_cast<float>(n) / 255.f;
+    return t;
+  }();
+  return table;
+}
+
 // GS samples a pixel at its integer coordinate; the GPU at the pixel centre, hence the half-pixel shift.
 GpuVert make_vert(const hwgs::Vertex &v, const hwgs::Vertex &colour_src, const VertexSetup &vs) {
   GpuVert o{};
+  const std::array<float, 256> &k255 = by_255(); // NX-2026-11-29-EM: was c.r / 255.f and so on
   const float px = static_cast<float>(v.x4) / 16.f + 0.5f;
   const float py = static_cast<float>(v.y4) / 16.f + 0.5f;
   o.x = px / static_cast<float>(kDkSurface) * 2.f - 1.f;
   o.y = vs.y_sign * (py / static_cast<float>(kDkSurface) * 2.f - 1.f);
   o.z = static_cast<float>(static_cast<double>(std::min(v.z, vs.z_max)) * vs.z_scale);
   const hwgs::Vertex &c = vs.flat ? colour_src : v;
-  o.r = c.r / 255.f;
-  o.g = c.g / 255.f;
-  o.b = c.b / 255.f;
-  o.a = c.a / 255.f;
+  o.r = k255[c.r];
+  o.g = k255[c.g];
+  o.b = k255[c.b];
+  o.a = k255[c.a];
   if (vs.alpha_op != 0) {
     const uint32_t a = c.a;
     const uint32_t r = vs.alpha_op == 1 ? (a * vs.alpha_k) >> 7 : vs.alpha_op == 3 ? a + vs.alpha_k : vs.alpha_k;
-    o.a = static_cast<float>(std::min<uint32_t>(r, 255u)) / 255.f;
+    o.a = k255[std::min<uint32_t>(r, 255u)];
   }
-  o.fog = v.fog / 255.f;
+  o.fog = k255[v.fog];
   if (!vs.tme) {
     o.s = o.t = 0.5f;
     o.q = 1.f;
@@ -1179,7 +1207,14 @@ constexpr uint32_t kMaxListOps = 2500u;
 // NX-2026-11-28-DY: 96 -> 256. Run DX: 27658 early submissions in about 4400 frames (6 per
 // frame) and 16% of the GS thread inside system calls; every submission is a call into the GPU
 // service. About 2 to 3 per frame keep the GPU working alongside.
-constexpr uint32_t kEagerOps = 256u;
+// NX-2026-11-28-ED: back to 96. The larger lists made things worse: GPU wait per 60 frames
+// in a race was 25 to 105 ms with 96 (run DX), 130 to 385 ms with 256 (run DY) and 130 to 430 ms
+// with 256 plus the extra submission of build DZ (run EC); time of the GS thread inside system
+// calls and waits was 17% with 96 and 25 to 28% with 256. The fps gain of build DY came from
+// its other change (the vertex trace).
+constexpr uint32_t kEagerOps = 96u;
+// NX-2026-11-28-ED: 0 = an early read-back never submits its own list (as in build DW).
+constexpr uint32_t kPrefetchSubmitOps = 0u;
 // NX-2026-11-28-DV: room per colour slot for an early read-back (128x512 pixels).
 constexpr uint32_t kPreBytes = 128u * 512u * 4u;
 constexpr uint32_t kSurfaceBytes = static_cast<uint32_t>(kDkSurface) * kDkSurface * 4u;
@@ -1969,7 +2004,7 @@ void prefetch_narrow(State &s, DkGpuStats &stats, Surface &c) {
   // found its copy still in the open list, behind up to 256 operations: run DY waited 228 to
   // 385 ms per 60 frames for the GPU, run DX 25 to 105. The list leaves here when it holds more
   // than 64 operations.
-  if (s.list_ops - s.eager_mark >= 64u) {
+  if (kPrefetchSubmitOps != 0u && s.list_ops - s.eager_mark >= kPrefetchSubmitOps) { // NX-2026-11-28-ED: off
     s.eager_mark = s.list_ops;
     s.submit(stats);
     if (s.gpu_error) c.pre_valid = false;
@@ -2193,20 +2228,28 @@ std::uint64_t tex_source_hash(const memory::LocalMemory &local, std::uint64_t te
   // NX-2026-11-27-BJ: two CRC-32C streams over alternate 16-byte halves, done by the CPU's CRC
   // instructions (the two streams do not wait for each other); the pair is the 64-bit hash. The
   // multiply-and-fold hash below cost 3 to 5 ms per race frame for 100 to 300 textures.
-  std::uint32_t c0 = 0x9E3779B9u ^ static_cast<std::uint32_t>(bytes), c1 = 0x7F4A7C15u;
+  // NX-2026-11-29-EM: four streams over 32 bytes instead of two over 16. A CRC instruction can
+  // start every cycle but its result comes three cycles later, so two chains left the unit idle
+  // a third of the time. The hash is only ever compared with hashes made here (TexMeta::src_hash),
+  // so a different value for the same bytes changes nothing. Run EK, race: about 3% of the GS thread.
+  std::uint32_t c0 = 0x9E3779B9u ^ static_cast<std::uint32_t>(bytes), c1 = 0x7F4A7C15u, c2 = 0x85EBCA6Bu, c3 = 0xC2B2AE35u;
   while (left > 0) {
-    const std::uint64_t run = std::min<std::uint64_t>(left, 0x400000u - at); // block aligned: multiple of 16
-    for (std::uint64_t i = 0; i < run; i += 16u) {
-      std::uint64_t w0, w1;
+    const std::uint64_t run = std::min<std::uint64_t>(left, 0x400000u - at); // block aligned: multiple of 16 (NX-2026-11-29-EM: and of 256, whole blocks, so of 32)
+    for (std::uint64_t i = 0; i < run; i += 32u) {
+      std::uint64_t w0, w1, w2, w3;
       std::memcpy(&w0, mem + at + i, 8);
       std::memcpy(&w1, mem + at + i + 8u, 8);
+      std::memcpy(&w2, mem + at + i + 16u, 8);
+      std::memcpy(&w3, mem + at + i + 24u, 8);
       c0 = __crc32cd(c0, w0);
       c1 = __crc32cd(c1, w1);
+      c2 = __crc32cd(c2, w2);
+      c3 = __crc32cd(c3, w3);
     }
     left -= run;
     at = 0;
   }
-  return (static_cast<std::uint64_t>(c0) << 32) | c1;
+  return (static_cast<std::uint64_t>(c0 ^ std::rotl(c2, 16)) << 32) | (c1 ^ std::rotl(c3, 16));
 #else
   std::uint64_t h = 0x9E3779B97F4A7C15ull ^ bytes;
   while (left > 0) {
@@ -2483,7 +2526,7 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.colour_active = 0;
   std::fprintf(stderr, "[hw-dk] init: colour×%d and depth surfaces created\n", kColourSlots);
   // NX-2026-11-27-AR: says which build wrote a log (run AQ's log could not be told from AP's).
-  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-11-28-EA)\n");
+  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-11-29-ER)\n");
   for (auto &d : s.depth_slots) d.is_depth = true;
 
   const uint32_t tex_bytes = tex_class_mem(kTexClassCount) + 0x1000u; // last page: the white texel
@@ -2747,22 +2790,25 @@ bool WritebackDk::self_test(std::string &error) {
   // sdmc:/switch/gt4recomp/depth_on to enable GPU depth draws (delete it if the game crashes).
   // NX-2026-11-27-Y: look for depth_on next to the NRO first (any folder name, e.g.
   // sdmc:/switch/GT4/), then fall back to the old fixed sdmc:/switch/gt4recomp/ path.
-  s.depth_available = false;
+  // NX-2026-11-29-EN: depth is ON by default now (every console run since 2026-11-27 had the
+  // depth_on file). An empty file `depth_off` in the same places turns it off; `depth_on` is no
+  // longer read.
+  s.depth_available = true;
   std::string depth_flag_found;
   {
-    const std::string app_flag = (gt4::platform::executable_directory() / "depth_on").string();
-    const char *candidates[] = {app_flag.c_str(), "depth_on", "sdmc:/switch/gt4recomp/depth_on"};
+    const std::string app_flag = (gt4::platform::executable_directory() / "depth_off").string();
+    const char *candidates[] = {app_flag.c_str(), "depth_off", "sdmc:/switch/gt4recomp/depth_off"};
     for (const char *path : candidates) {
       if (FILE *f = std::fopen(path, "rb")) {
         std::fclose(f);
-        s.depth_available = true;
+        s.depth_available = false;
         depth_flag_found = path;
         break;
       }
     }
-    std::fprintf(stderr, "[hw-dk] self-test: depth=%s (opt-in file %s%s)\n", s.depth_available ? "ON" : "off",
-                 s.depth_available ? depth_flag_found.c_str() : app_flag.c_str(),
-                 s.depth_available ? "" : " not found");
+    std::fprintf(stderr, "[hw-dk] self-test: depth=%s (opt-out file %s%s)\n", s.depth_available ? "ON" : "off",
+                 s.depth_available ? app_flag.c_str() : depth_flag_found.c_str(),
+                 s.depth_available ? " not found" : "");
   }
   std::fflush(stderr);
   error.clear();
@@ -2903,9 +2949,21 @@ void WritebackDk::report(std::FILE *out) const {
   // (hits); write-backs that had a copy which no longer matched (misses). Totals.
   std::fprintf(out, "[hw-dk] early read-back: on=%d copies=%llu hits=%llu misses=%llu\n", gt4_rb_early, gt4_rb_early_copies,
                gt4_rb_early_hits, gt4_rb_early_misses);
+  // NX-2026-11-29-EK: identical re-uploads, totals: whole-page 32-bit uploads looked at, dropped
+  // (and their size), and why the others were written: first of their rectangle, other data,
+  // memory changed since, GPU pixels not written back in the range.
+  std::fprintf(out, "[hw-dk] same uploads: on=%d checked=%llu dropped=%llu (%.1f MiB) | new=%llu data=%llu memory=%llu gpu=%llu\n",
+               gt4_upload_same, gt4_upload_same_stats[0], gt4_upload_same_stats[1],
+               static_cast<double>(gt4_upload_same_stats[2]) / 1024.0, gt4_upload_same_stats[3], gt4_upload_same_stats[4],
+               gt4_upload_same_stats[5], gt4_upload_same_stats[6]);
   // NX-2026-11-28-DX: totals since start.
   std::fprintf(out, "[hw-dk] uploaded pixels by format: 32-bit=%llu 8-bit=%llu 4-bit=%llu\n", gt4_upload_pixels[0],
                gt4_upload_pixels[1], gt4_upload_pixels[2]);
+  // NX-2026-11-28-EE: totals. `found` = work arrived while the thread was looking, `slept` = it
+  // went to sleep after all.
+  std::fprintf(out, "[hw-dk] empty queue: look for %d us | GS thread found=%llu slept=%llu | VU thread found=%llu slept=%llu\n",
+               gt4_queue_spin_us, gt4_queue_spin_hits[0], gt4_queue_spin_sleeps[0], gt4_queue_spin_hits[1],
+               gt4_queue_spin_sleeps[1]);
   if (state_) state_->max_list_ops = 0;
   for (auto &e : g_tex_evict) e = 0;
   last_report_ = cur;
@@ -3153,6 +3211,143 @@ void WritebackDk::before_memory_access(memory::LocalMemory &local, std::uint32_t
     // textures into memory that is also a (parked or sampled) render target.
     invalidate_textures_overlapping(s, block, blocks, stats_);
   }
+#endif
+}
+
+// NX-2026-11-29-EK: identical re-uploads. In the race the game uploads the same eight 32-bit
+// images (64 wide, 672 to 1216 rows, whole pages) every frame, about 1.75 MiB, plus smaller ones:
+// run EJ spent about 3.3 ms per frame converting them into GS memory, 1 to 2 ms in the access
+// hook and 1 ms hashing the textures they touched again (98% of those hashes found the same
+// bytes). An upload is dropped when it cannot change anything:
+//   - it covers whole pages of a 32-bit buffer (x = 0, width = DBW * 64, rows a multiple of 32),
+//     so it overwrites every byte of the block range [first, first + count) and those bytes
+//     depend on its data alone;
+//   - its data hashes to the value recorded for the last upload of the same rectangle, and the
+//     block range still hashes to what that upload left there (so nothing wrote there since);
+//   - no colour or depth surface has unflushed GPU pixels in the range (those would be newer than
+//     local memory, and the upload must replace them), and no page write-through region is pending;
+//   - it is not a movie piece and no movie is being mapped (the movie path watches uploads).
+// The hash is the 64-bit pair of CRC-32C streams of tex_source_hash. `upsame.off` turns it off.
+// NX-2026-11-29-EL: off by default now; `upsame.on` turns it on. Run EK, race: of 215,567 uploads
+// looked at, 4,422 were dropped; 188,898 found their range changed since (the big uploads overlap
+// one another: the game streams textures through the same GS memory every frame), and the hashing
+// cost 8.6% of the GS thread, more than it saved.
+extern "C" {
+int gt4_upload_same = 0;
+unsigned long long gt4_upload_same_stats[7] = {0, 0, 0, 0, 0, 0, 0}; // checked skipped MiB*1024 new src dst dirty
+}
+namespace {
+struct UploadMemo {
+  std::uint64_t src = 0, dst = 0;
+};
+std::unordered_map<std::uint64_t, UploadMemo> g_upload_memo;
+std::uint64_t g_upload_last_key = ~0ull, g_upload_last_src = 0;
+
+std::uint64_t crc64_bytes(const std::uint8_t *p, std::size_t n) {
+  std::uint32_t c0 = 0x9E3779B9u ^ static_cast<std::uint32_t>(n), c1 = 0x7F4A7C15u;
+#if defined(__ARM_FEATURE_CRC32)
+  std::size_t i = 0;
+  for (; i + 16u <= n; i += 16u) {
+    std::uint64_t w0, w1;
+    std::memcpy(&w0, p + i, 8);
+    std::memcpy(&w1, p + i + 8u, 8);
+    c0 = __crc32cd(c0, w0);
+    c1 = __crc32cd(c1, w1);
+  }
+  for (; i < n; ++i) c0 = __crc32cb(c0, p[i]);
+#else
+  for (std::size_t i = 0; i < n; ++i) {
+    c0 = (c0 ^ p[i]) * 0x01000193u;
+    c1 = (c1 + p[i]) * 0x9E3779B1u;
+  }
+#endif
+  return (static_cast<std::uint64_t>(c1) << 32) | c0;
+}
+
+// Whole 32-bit pages: the block range written and the memo key.
+bool upload_pages(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h, std::size_t bytes,
+                  std::uint32_t &first, std::uint32_t &count, std::uint64_t &key) {
+  if (psm != 0u || x != 0u || dbw == 0u || dbw > 32u || w != dbw * 64u || (y & 31u) != 0u || h == 0u || (h & 31u) != 0u ||
+      y + h > 2048u || dbp > 16383u)
+    return false;
+  if (bytes < static_cast<std::size_t>(w) * h * 4u) return false;
+  first = dbp + (y / 32u) * dbw * 32u;
+  count = (h / 32u) * dbw * 32u;
+  if (first + count > 16384u) return false;
+  key = static_cast<std::uint64_t>(dbp) | (static_cast<std::uint64_t>(dbw) << 14) | (static_cast<std::uint64_t>(y) << 20) |
+        (static_cast<std::uint64_t>(h) << 32);
+  return true;
+}
+} // namespace
+
+bool WritebackDk::upload_unchanged(memory::LocalMemory &local, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y,
+                                   unsigned w, unsigned h, const std::uint8_t *data, std::size_t bytes) {
+#if !defined(__SWITCH__)
+  (void)local, (void)dbp, (void)dbw, (void)psm, (void)x, (void)y, (void)w, (void)h, (void)data, (void)bytes;
+  return false;
+#else
+  std::uint32_t first = 0, count = 0;
+  std::uint64_t key = 0;
+  g_upload_last_key = ~0ull; // the hash kept for upload_written is this upload's or none
+  if (!gt4_upload_same || !ready_ || !state_ || !data) return false;
+  if (gt4_gs_movie_data || gt4_movie_gpu_ns::g.active) return false;
+  if (!upload_pages(dbp, dbw, psm, x, y, w, h, bytes, first, count, key)) return false;
+  ++gt4_upload_same_stats[0];
+  State &s = *state_;
+  bool dirty = s.newer_pending_any;
+  for (int i = 0; i < kColourSlots && !dirty; ++i) dirty = s.colour[i].dirty_overlaps(first, count);
+  for (const auto &d : s.depth_slots) dirty = dirty || d.dirty_overlaps(first, count);
+  const std::uint64_t src = crc64_bytes(data, static_cast<std::size_t>(w) * h * 4u);
+  g_upload_last_key = key;
+  g_upload_last_src = src;
+  if (dirty) {
+    ++gt4_upload_same_stats[6];
+    return false;
+  }
+  const auto it = g_upload_memo.find(key);
+  if (it == g_upload_memo.end()) {
+    ++gt4_upload_same_stats[3];
+    return false;
+  }
+  if (it->second.src != src) {
+    ++gt4_upload_same_stats[4];
+    return false;
+  }
+  const std::uint64_t dst = crc64_bytes(local.bytes().data() + static_cast<std::size_t>(first) * memory::kBlockBytes,
+                                        static_cast<std::size_t>(count) * memory::kBlockBytes);
+  if (dst != it->second.dst) {
+    ++gt4_upload_same_stats[5];
+    return false;
+  }
+  ++gt4_upload_same_stats[1];
+  gt4_upload_same_stats[2] += (static_cast<unsigned long long>(w) * h * 4u) >> 10;
+  // The movie path keeps the upload shapes it reports; it is told as it would have been.
+  gt4_movie_gpu_commit(0, dbp, dbw, psm, x, y, w, h);
+  return true;
+#endif
+}
+
+void WritebackDk::upload_written(memory::LocalMemory &local, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y,
+                                 unsigned w, unsigned h, const std::uint8_t *data, std::size_t bytes) {
+#if !defined(__SWITCH__)
+  (void)local, (void)dbp, (void)dbw, (void)psm, (void)x, (void)y, (void)w, (void)h, (void)data, (void)bytes;
+#else
+  std::uint32_t first = 0, count = 0;
+  std::uint64_t key = 0;
+  if (!gt4_upload_same || !data) return;
+  if (!upload_pages(dbp, dbw, psm, x, y, w, h, bytes, first, count, key)) return;
+  if (gt4_gs_movie_data || gt4_movie_gpu_ns::g.active) {
+    // The movie path may have kept this write out of memory: nothing is known about the range.
+    g_upload_memo.erase(key);
+    g_upload_last_key = ~0ull;
+    return;
+  }
+  const std::uint64_t src =
+      key == g_upload_last_key ? g_upload_last_src : crc64_bytes(data, static_cast<std::size_t>(w) * h * 4u);
+  g_upload_last_key = ~0ull;
+  if (g_upload_memo.size() > 4096u) g_upload_memo.clear();
+  g_upload_memo[key] = UploadMemo{src, crc64_bytes(local.bytes().data() + static_cast<std::size_t>(first) * memory::kBlockBytes,
+                                                   static_cast<std::size_t>(count) * memory::kBlockBytes)};
 #endif
 }
 
@@ -3868,32 +4063,49 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     uint32_t tex_rows = 1u << std::min<uint32_t>(hwgs::tex0::Th(tex0), 10u);
     if (hwgs::clampreg::Wmt(ctx.clamp) == 2u)
       tex_rows = std::min<uint32_t>(tex_rows, static_cast<uint32_t>(hwgs::clampreg::Maxv(ctx.clamp)) + 1u);
+    // NX-2026-11-29-EK: the texel range of the batch's vertices, computed once. The three blocks
+    // below each walked every vertex with the same divisions (run EJ, race: about 4% of the GS
+    // thread). Same expressions, same values.
+    double uv_u_lo = 1e30, uv_u_hi = -1e30, uv_v_lo = 1e30, uv_v_hi = -1e30;
+    {
+      const bool fst_uv = bit(prim, hwgs::primbit::kFst);
+      const double tw_d = static_cast<double>(1u << std::min<uint32_t>(hwgs::tex0::Tw(tex0), 10u));
+      const double th_d = static_cast<double>(1u << std::min<uint32_t>(hwgs::tex0::Th(tex0), 10u));
+      // NX-2026-11-29-EM: a strip's triangles repeat its vertices (vertex i of the batch is usually vertex
+      // i - 2 again); a vertex whose texture fields are bit for bit those of vertex i - 2 adds nothing to
+      // the minimum and maximum, so its two divisions are skipped.
+      const auto &bv = batch.vertices;
+      const auto same_tex = [fst_uv](const hwgs::Vertex &a, const hwgs::Vertex &b) {
+        if (fst_uv) return a.u == b.u && a.v == b.v;
+        return std::bit_cast<std::uint32_t>(a.s) == std::bit_cast<std::uint32_t>(b.s) &&
+               std::bit_cast<std::uint32_t>(a.t) == std::bit_cast<std::uint32_t>(b.t) &&
+               std::bit_cast<std::uint32_t>(a.q) == std::bit_cast<std::uint32_t>(b.q);
+      };
+      for (std::size_t i = 0; i < bv.size(); ++i) {
+        const auto &vx = bv[i];
+        if (i >= 2u && same_tex(vx, bv[i - 2u])) continue;
+        const double u = fst_uv ? vx.u / 16.0 : (vx.q != 0.0f ? static_cast<double>(vx.s) / vx.q * tw_d : 1e30);
+        const double v = fst_uv ? vx.v / 16.0 : (vx.q != 0.0f ? static_cast<double>(vx.t) / vx.q * th_d : 1e30);
+        uv_u_lo = std::min(uv_u_lo, u);
+        uv_u_hi = std::max(uv_u_hi, u);
+        uv_v_lo = std::min(uv_v_lo, v);
+        uv_v_hi = std::max(uv_v_hi, v);
+      }
+    }
     // NX-2026-11-27-AO: and by the largest V any vertex of the batch has (plus one row for
     // filtering), when every V lies inside the texture. MAXV alone did not help: the HUD texture
     // keeps MAXV at its full declared height.
     {
-      const bool fst_uv = bit(prim, hwgs::primbit::kFst);
       const double th_d = static_cast<double>(1u << std::min<uint32_t>(hwgs::tex0::Th(tex0), 10u));
-      double v_lo = 1e30, v_hi = -1e30;
-      for (const auto &vx : batch.vertices) {
-        const double v = fst_uv ? vx.v / 16.0 : (vx.q != 0.0f ? static_cast<double>(vx.t) / vx.q * th_d : 1e30);
-        v_lo = std::min(v_lo, v);
-        v_hi = std::max(v_hi, v);
-      }
+      const double v_lo = uv_v_lo, v_hi = uv_v_hi;  // NX-2026-11-29-EK: was a loop over the vertices
       if (v_lo >= 0.0 && v_hi < th_d) tex_rows = std::min<uint32_t>(tex_rows, static_cast<uint32_t>(v_hi) + 2u);
     }
     // NX-2026-11-27-DJ: the same for the columns (used by the block list below only): a texture
     // declared 256 wide of which 208 columns were uploaded and are sampled.
     uint32_t tex_cols = 1u << std::min<uint32_t>(hwgs::tex0::Tw(tex0), 10u);
     {
-      const bool fst_uv = bit(prim, hwgs::primbit::kFst);
       const double tw_d = static_cast<double>(tex_cols);
-      double u_lo = 1e30, u_hi = -1e30;
-      for (const auto &vx : batch.vertices) {
-        const double u = fst_uv ? vx.u / 16.0 : (vx.q != 0.0f ? static_cast<double>(vx.s) / vx.q * tw_d : 1e30);
-        u_lo = std::min(u_lo, u);
-        u_hi = std::max(u_hi, u);
-      }
+      const double u_lo = uv_u_lo, u_hi = uv_u_hi;  // NX-2026-11-29-EK: was a loop over the vertices
       if (u_lo >= 0.0 && u_hi < tw_d) tex_cols = std::min<uint32_t>(tex_cols, static_cast<uint32_t>(u_hi) + 2u);
     }
     // NX-2026-11-27-DK: for the block list, the rows and columns without the two spare ones. Run DJ:
@@ -3903,18 +4115,10 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     // 0..N onto its pixels samples texel centres up to N - 0.5, so row ceil(N) - 1 is the last one.
     uint32_t list_rows = tex_rows, list_cols = tex_cols;
     {
-      const bool fst_uv = bit(prim, hwgs::primbit::kFst);
       const double tw_d = static_cast<double>(1u << std::min<uint32_t>(hwgs::tex0::Tw(tex0), 10u));
       const double th_d = static_cast<double>(1u << std::min<uint32_t>(hwgs::tex0::Th(tex0), 10u));
-      double u_lo = 1e30, u_hi = -1e30, v_lo = 1e30, v_hi = -1e30;
-      for (const auto &vx : batch.vertices) {
-        const double u = fst_uv ? vx.u / 16.0 : (vx.q != 0.0f ? static_cast<double>(vx.s) / vx.q * tw_d : 1e30);
-        const double v = fst_uv ? vx.v / 16.0 : (vx.q != 0.0f ? static_cast<double>(vx.t) / vx.q * th_d : 1e30);
-        u_lo = std::min(u_lo, u);
-        u_hi = std::max(u_hi, u);
-        v_lo = std::min(v_lo, v);
-        v_hi = std::max(v_hi, v);
-      }
+      // NX-2026-11-29-EK: was a loop over the vertices
+      const double u_lo = uv_u_lo, u_hi = uv_u_hi, v_lo = uv_v_lo, v_hi = uv_v_hi;
       if (u_lo >= 0.0 && u_hi <= tw_d) list_cols = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(u_hi)));
       if (v_lo >= 0.0 && v_hi <= th_d) list_rows = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(v_hi)));
     }

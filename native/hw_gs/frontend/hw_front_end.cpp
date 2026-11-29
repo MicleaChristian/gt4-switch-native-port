@@ -249,6 +249,10 @@ void FrontEnd::StripVertices(const StripVertex* vertices, size_t count) {
     // registers it leaves); the ones between only count, as Kick would count them.
     const bool skipRuns =
         options_.fastPaths && static_cast<PrimType>(registers_.EffectivePrim() & 7u) == PrimType::TriangleStrip;
+    if (skipRuns && options_.stripRun) {  // NX-2026-11-29-EL
+        StripRun(vertices, count);
+        return;
+    }
     for (size_t i = 0; i < count; ++i) {
         st_ = vertices[i].st;  // WriteRegister(ST) and WriteRegister(RGBAQ) only store these
         rgbaq_ = vertices[i].rgbaq;
@@ -263,6 +267,177 @@ void FrontEnd::StripVertices(const StripVertex* vertices, size_t count) {
                 i += skipped;
             }
         }
+    }
+}
+
+// NX-2026-11-29-EL: StripVertices for a triangle strip with the fast paths on, as one loop. Per vertex it does what
+// Kick does, in the same order (fog, the vertex into the queue, the flush decision, then either the queue advance of
+// a non-drawing kick or the candidate, ShouldDraw, the auto-flush test, the snapshot, AppendPrimitive and the
+// capacity flush), and the IN-467 skip of non-drawing runs is the same. What changes is where values come from: a
+// strip packet writes no register, and a flush changes only the batch, so PRIM, the context, XYOFFSET and SCISSOR
+// are read once; the three vertices of a triangle are read in the queue instead of being copied into a candidate
+// and then into a local array. Run EK, race: Kick, ShouldDraw, AppendPrimitive, MakeVertex, BuildCandidate and
+// StripVertices were 15% of the GS thread, for about 520 batches per frame.
+void FrontEnd::StripRun(const StripVertex* vertices, size_t count) {
+    const uint64_t prim = registers_.EffectivePrim();
+    const uint32_t typeBits = static_cast<uint32_t>(prim & 7u);
+    const PrimType type = PrimType::TriangleStrip;
+    const PrimClass cls = ClassOfType(typeBits);
+    const uint32_t contextIndex = static_cast<uint32_t>((prim >> primbit::kCtxt) & 1u);
+    const ContextRegs& ctx = registers_.Context(contextIndex);
+    const int32_t offsetX = static_cast<int32_t>(BitRange(ctx.xyoffset, 0, 15));
+    const int32_t offsetY = static_cast<int32_t>(BitRange(ctx.xyoffset, 32, 47));
+    // ShouldDraw's scissor and cull rectangle.
+    PixelRect scissorRect;
+    scissorRect.x0 = static_cast<int32_t>(BitRange(ctx.scissor, 0, 10));
+    scissorRect.x1 = static_cast<int32_t>(BitRange(ctx.scissor, 16, 26));
+    scissorRect.y0 = static_cast<int32_t>(BitRange(ctx.scissor, 32, 42));
+    scissorRect.y1 = static_cast<int32_t>(BitRange(ctx.scissor, 48, 58));
+    const bool scissorOk = scissorWritten_ && scissorRect.x1 >= scissorRect.x0 && scissorRect.y1 >= scissorRect.y0;
+    const int32_t cullX0 = scissorRect.x0 * 16 - 8;
+    const int32_t cullX1 = scissorRect.x1 * 16 + 8;
+    const int32_t cullY0 = scissorRect.y0 * 16 - 8;
+    const int32_t cullY1 = scissorRect.y1 * 16 + 8;
+    const bool autoflushPossible = options_.autoflush == AutoflushMode::All;  // Sprites mode never splits triangles
+
+    for (size_t i = 0; i < count; ++i) {
+        const StripVertex& in = vertices[i];
+        st_ = in.st;
+        rgbaq_ = in.rgbaq;
+        const GifKick& kick = in.kick;
+        if (kick.hasFog) {
+            fog_ = kick.fog;
+        }
+        {
+            Vertex vertex;  // MakeVertex
+            vertex.x4 = static_cast<int32_t>(kick.x) - offsetX;
+            vertex.y4 = static_cast<int32_t>(kick.y) - offsetY;
+            vertex.z = kick.z;
+            vertex.r = static_cast<uint8_t>(BitRange(rgbaq_, 0, 7));
+            vertex.g = static_cast<uint8_t>(BitRange(rgbaq_, 8, 15));
+            vertex.b = static_cast<uint8_t>(BitRange(rgbaq_, 16, 23));
+            vertex.a = static_cast<uint8_t>(BitRange(rgbaq_, 24, 31));
+            vertex.q = BitsToFloat(static_cast<uint32_t>(rgbaq_ >> 32));
+            vertex.s = BitsToFloat(static_cast<uint32_t>(st_));
+            vertex.t = BitsToFloat(static_cast<uint32_t>(st_ >> 32));
+            vertex.u = static_cast<uint32_t>(BitRange(uv_, 0, 13));
+            vertex.v = static_cast<uint32_t>(BitRange(uv_, 16, 29));
+            vertex.fog = fog_;
+            queue_.push_back(vertex);
+        }
+        counters_.Add(Counter::Vertices);
+
+        if (!batch_.Empty()) {
+            const ContextRegs& liveSnapCtx = registers_.Context(batch_.state.contextIndex);
+            const bool classChanged = cls != batch_.cls;
+            const bool xyoffsetDirty = Dirty(liveSnapCtx.xyoffset, batch_.state.ctx.xyoffset, kXyoffsetMask);
+            if ((kick.drawing || classChanged || xyoffsetDirty) && flushDecisionStale_) {
+                if (const std::optional<FlushReason> reason = DecideFlush()) {
+                    FlushBatch(*reason);
+                } else {
+                    flushDecisionStale_ = false;
+                }
+            }
+        }
+
+        if (!kick.drawing) {
+            if (queue_.size() >= 3u) {
+                counters_.Add(Counter::PrimsSkipped);
+                queue_.erase_first();
+            }
+            // IN-467 (as in StripVertices): the middle of a run of non-drawing kicks only counts.
+            size_t end = i + 1;
+            while (end < count && !vertices[end].kick.drawing) ++end;
+            if (end - i > 3u) {
+                const size_t skipped = end - i - 3u;
+                counters_.Add(Counter::Vertices, skipped);
+                counters_.Add(Counter::PrimsSkipped, skipped);
+                i += skipped;
+            }
+            continue;
+        }
+
+        const size_t n = queue_.size();
+        if (n < 3u) {
+            continue;  // BuildCandidate: not enough vertices yet (Kick returns before the queue advance)
+        }
+        const Vertex& v0 = queue_[n - 3];
+        const Vertex& v1 = queue_[n - 2];
+        const Vertex& v2 = queue_[n - 1];
+
+        // ShouldDraw for a triangle.
+        PixelRect rect;
+        bool drawable = scissorOk;
+        if (drawable) {
+            const int32_t minX = std::min(std::min(v0.x4, v1.x4), v2.x4);
+            const int32_t maxX = std::max(std::max(v0.x4, v1.x4), v2.x4);
+            const int32_t minY = std::min(std::min(v0.y4, v1.y4), v2.y4);
+            const int32_t maxY = std::max(std::max(v0.y4, v1.y4), v2.y4);
+            if ((v0.x4 == v1.x4 && v0.y4 == v1.y4) || (v0.x4 == v2.x4 && v0.y4 == v2.y4) || (v1.x4 == v2.x4 && v1.y4 == v2.y4)) {
+                drawable = false;  // degenerate triangle
+            } else if (maxX < cullX0 || minX > cullX1 || maxY < cullY0 || minY > cullY1) {
+                drawable = false;
+            } else {
+                PixelRect raw;
+                const int32_t coverX0 = (minX + 15) & ~15;
+                const int32_t coverX1 = (maxX - 1) & ~15;
+                const int32_t coverY0 = (minY + 15) & ~15;
+                const int32_t coverY1 = (maxY - 1) & ~15;
+                if (coverX0 > coverX1 || coverY0 > coverY1) {
+                    if (options_.cullUncovered) {
+                        drawable = false;
+                    } else {
+                        raw = PixelRect{minX >> 4, minY >> 4, (maxX - 1) >> 4, (maxY - 1) >> 4};
+                        if (raw.x1 < raw.x0) raw.x1 = raw.x0;
+                        if (raw.y1 < raw.y0) raw.y1 = raw.y0;
+                    }
+                } else {
+                    raw = PixelRect{coverX0 >> 4, coverY0 >> 4, coverX1 >> 4, coverY1 >> 4};
+                }
+                if (drawable) {
+                    rect = IntersectRects(raw, scissorRect);
+                    drawable = !rect.Empty();
+                }
+            }
+        }
+
+        if (drawable) {
+            if (autoflushPossible && !batch_.Empty()) {
+                Candidate candidate;
+                candidate.count = 3;
+                candidate.vertices[0] = v0;
+                candidate.vertices[1] = v1;
+                candidate.vertices[2] = v2;
+                if (AutoflushWanted(candidate, type)) {
+                    counters_.Add(Counter::AutoflushSplits);
+                    FlushBatch(FlushReason::Autoflush);
+                }
+            }
+            if (batch_.Empty()) {
+                TakeSnapshot(contextIndex);
+            }
+            // AppendPrimitive for a triangle.
+            PrimRecord record;
+            record.type = type;
+            record.first = static_cast<uint32_t>(batch_.vertices.size());
+            record.count = 3;
+            record.rect = rect;
+            batch_.vertices.push_back(v0);
+            batch_.vertices.push_back(v1);
+            batch_.vertices.push_back(v2);
+            batch_.prims.push_back(record);
+            batch_.drawRect = UnionRects(batch_.drawRect, rect);
+            counters_.Add(Counter::PrimsEmitted);
+            const uint32_t limit = batch_.cls == PrimClass::Sprite     ? kLimitSprite
+                                   : batch_.cls == PrimClass::Triangle ? kLimitTriangle
+                                                                       : kLimitPointLine;
+            if (batch_.vertices.size() >= limit) {
+                FlushBatch(FlushReason::Capacity);
+            }
+        } else {
+            counters_.Add(Counter::PrimsSkipped);
+        }
+        queue_.erase_first();
     }
 }
 

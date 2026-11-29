@@ -30,6 +30,22 @@ bool write_text(const std::filesystem::path &path, const std::string &text) {
     return static_cast<bool>(file);
 }
 
+// NX-2026-11-29-EQ: "a,b,c" into its items (empty items are dropped).
+std::vector<std::string> split_list(const std::string &text) {
+    std::vector<std::string> items;
+    std::string item;
+    for (char c : text) {
+        if (c == ',') {
+            if (!item.empty()) items.push_back(item);
+            item.clear();
+        } else {
+            item += c;
+        }
+    }
+    if (!item.empty()) items.push_back(item);
+    return items;
+}
+
 bool read_bytes(const std::filesystem::path &path, std::vector<std::uint8_t> &bytes, std::string &error) {
     std::ifstream file(path, std::ios::binary);
     if (!file) {
@@ -54,6 +70,7 @@ int main(int argc, char **argv) {
     std::size_t programs_per_file = 0;
     // --unit 0 selects the VU0 profile (slice 160). Only explicit-entry mode supports it.
     int unit = 1;
+    gt4::vurecomp::FastOptions fast;  // NX-2026-11-29-EQ
     int first = 1;
     while (first < argc && argv[first][0] == '-') {
         const std::string option = argv[first];
@@ -82,11 +99,33 @@ int main(int argc, char **argv) {
         } else if (option == "--programs-per-file" && first + 1 < argc) {
             programs_per_file = std::strtoull(argv[first + 1], nullptr, 10);
             first += 2;
+        } else if (option == "--fast") {
+            // NX-2026-11-29-EQ: the fast form (FastOptions in vurecomp.hpp), VU1 only.
+            fast.enabled = true;
+            first += 1;
+        } else if (option == "--fast-keep-registers") {
+            // The fast form without the local registers: only the continued jumps.
+            fast.local_registers = false;
+            first += 1;
+        } else if (option == "--plain-keys" && first + 1 < argc) {
+            // Comma-separated 16-digit hex keys emitted in the default form under --fast.
+            for (const std::string &item : split_list(argv[first + 1])) fast.plain_keys.push_back(std::strtoull(item.c_str(), nullptr, 16));
+            first += 2;
+        } else if (option == "--no-continue" && first + 1 < argc) {
+            // Comma-separated hex addresses never continued inside a function under --fast.
+            for (const std::string &item : split_list(argv[first + 1]))
+                fast.no_continue.push_back(static_cast<std::uint32_t>(std::strtoul(item.c_str(), nullptr, 16)));
+            first += 2;
         } else {
             std::fprintf(stderr, "gt4_vu_recomp: unknown option %s\n", option.c_str());
             return 2;
         }
     }
+    if (fast.enabled && unit != 1) {
+        std::fprintf(stderr, "gt4_vu_recomp: --fast is for unit 1 only\n");
+        return 2;
+    }
+    gt4::vurecomp::set_fast_options(fast);
     const bool explicit_mode = !image_argument.empty() || !entries_argument.empty();
     const int positional = argc - first;
     const bool usage_ok = explicit_mode ? (!image_argument.empty() && !entries_argument.empty() && positional == 1) : positional == 2;

@@ -101,6 +101,16 @@ public:
   // overlaps them, and forgets the GPU copies when the transfer writes over them.
   void before_memory_access(memory::LocalMemory &local, std::uint32_t block, std::uint32_t blocks, bool write);
 
+  // NX-2026-11-29-EK: identical re-uploads (front end gt4_gs_upload_same_hook). True when this
+  // complete HOST->LOCAL upload of whole 32-bit pages would store exactly the bytes local memory
+  // holds (its source is the same as the last upload of that rectangle, checked by hash, and the
+  // destination still holds what that upload stored) and no GPU surface has unflushed pixels in
+  // those blocks; the upload can then be dropped. upload_written records a completed upload.
+  bool upload_unchanged(memory::LocalMemory &local, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y,
+                        unsigned w, unsigned h, const std::uint8_t *data, std::size_t bytes);
+  void upload_written(memory::LocalMemory &local, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w,
+                      unsigned h, const std::uint8_t *data, std::size_t bytes);
+
   // Count a batch that was not drawn on the GPU (no soft fallback).
   void note_cpu_fallback();
 

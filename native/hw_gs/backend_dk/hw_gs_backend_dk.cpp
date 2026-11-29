@@ -21,8 +21,32 @@
 
 #include <switch.h>
 
+// NX-2026-11-29-EK: front end hooks for identical re-uploads (frontend/hw_transfers.cpp).
+extern "C" {
+extern int (*gt4_gs_upload_same_hook)(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                                      const unsigned char *data, size_t bytes);
+extern void (*gt4_gs_upload_done_hook)(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                                       const unsigned char *data, size_t bytes);
+}
+
 namespace gt4::hw {
 namespace {
+
+// NX-2026-11-29-EK: the drawer and the CPU renderer whose local memory the uploads go to.
+hwgs::dk::WritebackDk *g_same_wb = nullptr;
+hwgs::cpuref::CpuRenderer *g_same_cpu = nullptr;
+int upload_same(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                const unsigned char *data, size_t bytes) {
+  if (!g_same_wb || !g_same_cpu) return 0;
+  gt4::perf::Scope flush(gt4::perf::kGsFlush);
+  return g_same_wb->upload_unchanged(g_same_cpu->Memory().Local(), dbp, dbw, psm, x, y, w, h, data, bytes) ? 1 : 0;
+}
+void upload_done(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                 const unsigned char *data, size_t bytes) {
+  if (!g_same_wb || !g_same_cpu) return;
+  gt4::perf::Scope flush(gt4::perf::kGsFlush);
+  g_same_wb->upload_written(g_same_cpu->Memory().Local(), dbp, dbw, psm, x, y, w, h, data, bytes);
+}
 
 constexpr std::uint32_t privileged_base = 0x12000000u;
 constexpr std::uint32_t privileged_end = 0x12001FFFu;
@@ -129,6 +153,11 @@ bool Backend::init(const Options &options, std::string &error) {
       gt4::perf::Scope flush(gt4::perf::kGsFlush);
       wb->before_memory_access(cpu->Memory().Local(), block, blocks, write);
     });
+    // NX-2026-11-29-EK: see WritebackDk::upload_unchanged.
+    g_same_wb = wb;
+    g_same_cpu = cpu;
+    gt4_gs_upload_same_hook = upload_same;
+    gt4_gs_upload_done_hook = upload_done;
   }
   s.report.device_name = "deko3d (Switch)";
   s.report.vendor_id = 0x10DE; // Tegra X1

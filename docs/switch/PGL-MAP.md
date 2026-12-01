@@ -353,7 +353,7 @@ Check: `[pgl-native]` `set_images` above 0, `binds` above 0 and `fills` far belo
 `[upload-shapes]` loses the 360x270 lines; the menu pictures have the right colours. First test of the native
 texel build (N3's never ran).
 
-## Slice N2, 4-bit images (build NX-2026-12-01-FS, not yet run on the console when written)
+## Slice N2, 4-bit images (build NX-2026-12-01-FS)
 
 The take rule of `gt4_pgl_texset_uploaded` now includes 4-bit images of even width; `guest_fill_texture` reads
 two pixels a byte (the left one in the low half) through the 16-entry palette, and the hash covers half as many
@@ -361,3 +361,9 @@ bytes. 32-bit images are not taken (Reading, from the upload shapes and earlier 
 other formats as raw 64-pixel-wide 32-bit strips of GS memory and draws from inside them with their own format and
 address, so such a strip is a piece of GS memory, not a picture; and a palette is a small 32-bit image. Making
 those native needs GS memory itself backed by guest memory, which is a different mechanism from a guest image.
+
+Result on the console (Confirmed, run FS, GT mode menus by hand): `set_images=22620 whole=22611 fills=83
+binds=29871 binds_refused=0 lost=0`. The 4-bit upload lines (psm 14) and the 360x270 line are gone from
+`[upload-shapes]`, the menus hold 59.9 frames per second, and the owner reports the pictures as correct. Uploads
+that remain: the 32-bit strips, the palettes, and one 8-bit 256x256 image that comes by another route. Race select is
+now limited by VU1 (about 27 ms, 3,630 calls a frame), so the next gain in a race is on the 3D path, not here.

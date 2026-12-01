@@ -106,6 +106,9 @@ public:
   // holds (its source is the same as the last upload of that rectangle, checked by hash, and the
   // destination still holds what that upload stored) and no GPU surface has unflushed pixels in
   // those blocks; the upload can then be dropped. upload_written records a completed upload.
+  // NX-2026-12-01-GE: see the definition.
+  void note_content(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                    const std::uint8_t *data, std::size_t bytes);
   bool upload_unchanged(memory::LocalMemory &local, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y,
                         unsigned w, unsigned h, const std::uint8_t *data, std::size_t bytes);
   void upload_written(memory::LocalMemory &local, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w,

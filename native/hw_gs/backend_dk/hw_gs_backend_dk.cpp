@@ -45,6 +45,7 @@ void upload_done(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned 
                  const unsigned char *data, size_t bytes) {
   if (!g_same_wb || !g_same_cpu) return;
   gt4::perf::Scope flush(gt4::perf::kGsFlush);
+  g_same_wb->note_content(dbp, dbw, psm, x, y, w, h, data, bytes);  // NX-2026-12-01-GE
   g_same_wb->upload_written(g_same_cpu->Memory().Local(), dbp, dbw, psm, x, y, w, h, data, bytes);
 }
 

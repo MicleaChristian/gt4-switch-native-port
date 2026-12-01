@@ -77,6 +77,17 @@ enum : std::uint32_t { kVuGif = 100, kVuPriv = 101, kVuPresent = 102, kVuStop = 
 enum : std::uint32_t { kCmdWrap = 0, kCmdGif = 1, kCmdPriv = 2, kCmdPresent = 3, kCmdStop = 4 };
 // NX-2026-11-27-CT: movie pieces without pixels, see gs_execute and gt4_movie_gif_tile.
 constexpr std::uint32_t kGifMovieFlag = 0x100u;
+// NX-2026-12-01-GE, native race textures, slice T1 (docs/switch/NATIVE-3D.md): a GIF piece whose bytes have a
+// content number (the runtime queue's hash of a payload it sends by replay or by reference). arg = path | flag,
+// value = the number. The GS thread makes it known to the renderer while the piece is parsed.
+constexpr std::uint32_t kGifIdFlag = 0x200u;
+extern "C" {
+extern unsigned long long gt4_ring_payload_id;  // runtime gs/queue.cpp, VU thread
+extern unsigned long long gt4_gs_piece_id;      // native/hw_gs/backend_dk/writeback_dk.cpp, GS thread
+extern const unsigned char *gt4_gs_piece_data;
+extern unsigned long long gt4_gs_piece_bytes;
+extern int gt4_tex_ids;                         // 0 with `texids.off`
+}
 
 // NX-2026-11-27-DN: frame skip, an experiment. With an empty file `frameskip2`, `frameskip3` or
 // `frameskip4` next to the program only one guest frame in 2, 3 or 4 is drawn:
@@ -128,6 +139,16 @@ void gs_execute(const CmdHeader &h, const std::uint8_t *payload) {
         gt4_gs_movie_data = 1;
         backend->gif_transfer(static_cast<int>(h.arg & 0xFFu), zeros.data(), static_cast<std::size_t>(qwc) * 16u);
         gt4_gs_movie_data = 0;
+        break;
+      }
+      if (h.arg & kGifIdFlag) {  // NX-2026-12-01-GE
+        gt4_gs_piece_id = h.value;
+        gt4_gs_piece_data = payload;
+        gt4_gs_piece_bytes = h.bytes;
+        backend->gif_transfer(static_cast<int>(h.arg & 0xFFu), payload, h.bytes);
+        gt4_gs_piece_id = 0;
+        gt4_gs_piece_data = nullptr;
+        gt4_gs_piece_bytes = 0;
         break;
       }
       backend->gif_transfer(static_cast<int>(h.arg), payload, h.bytes);
@@ -526,7 +547,14 @@ unsigned long long gt4_ring_byref_stats[3] = {0, 0, 0};
 extern "C" void gt4_switch_vu_forward(std::uint32_t type, std::uint32_t arg0, std::uint32_t arg1,
                                       const std::uint8_t *payload, std::uint32_t bytes) {
   switch (type) {
-    case kVuGif: gs_post(kCmdGif, arg0, arg1, payload, bytes); break; // NX-2026-11-27-CT: arg1 carried (0 but for movie pieces)
+    case kVuGif:
+      // NX-2026-12-01-GE: a piece with a content number carries it in `value` (arg1 is 0 but for movie pieces).
+      if (gt4_tex_ids && gt4_ring_payload_id != 0ull && arg1 == 0u && arg0 < 0x100u) {
+        gs_post(kCmdGif, arg0 | kGifIdFlag, gt4_ring_payload_id, payload, bytes);
+        break;
+      }
+      gs_post(kCmdGif, arg0, arg1, payload, bytes);  // NX-2026-11-27-CT: arg1 carried (0 but for movie pieces)
+      break;
     case kVuPriv: {
       std::uint64_t value = 0;
       if (bytes >= sizeof value) std::memcpy(&value, payload, sizeof value);

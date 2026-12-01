@@ -35,6 +35,8 @@ extern unsigned long long gt4_z_merge_counts[3];   // NX-2026-12-01-FW: depth ba
 extern int gt4_z_merge;
 extern unsigned long long gt4_strip3d_mixed;  // NX-2026-12-01-GD, writeback_dk.cpp
 extern int gt4_gs_strip_mix;                   // hw_gs_registers.cpp
+extern int gt4_tex_ids;                        // NX-2026-12-01-GE, writeback_dk.cpp
+extern unsigned long long gt4_tex_id_stats[4];
 }
 
 namespace {
@@ -139,6 +141,8 @@ void gt4_strip3d_report(unsigned long long frame) {
                gt4_strip3d_backend[1], gt4_strip3d_backend[2], gt4_strip3d_backend[3]);
   std::fprintf(stderr, "[strip3d] f=%llu mix=%d batches with records and primitives=%llu\n", frame, gt4_gs_strip_mix,
                gt4_strip3d_mixed);
+  std::fprintf(stderr, "[tex-ids] f=%llu on=%d uploads noted=%llu blocks noted=%llu textures by number=%llu textures hashed=%llu\n",
+               frame, gt4_tex_ids, gt4_tex_id_stats[0], gt4_tex_id_stats[1], gt4_tex_id_stats[2], gt4_tex_id_stats[3]);
   std::fprintf(stderr,
                "[strip3d] f=%llu check calls=%llu vertices=%llu "
                "xy same=%llu one=%llu more=%llu worst=%u z same=%llu near=%llu more=%llu worst=%u facing=%llu q=%llu colour=%llu fog=%llu xyzf=%llu\n",

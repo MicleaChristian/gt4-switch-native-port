@@ -294,3 +294,111 @@ GIF work. GD is kept (correct, not slower); `strip3d.nomix` turns it off.
 
 State of the frame on the race bench, build GD, milliseconds a frame: game code 21.9 (main thread 80% busy), VU1
 14.3 (was about 22 before G2 and G3), GIF 26.2, GPU draw 17.5, flush 2.6 (GS thread 96% busy, the limit).
+
+## Where the GS thread's time goes (race bench, build GD, measured 2026-12-01)
+
+Tool: `tools/emu-debug/prof/regions.py <elf> <prof log> gs <from frame> [function] [step]` (the profiler's 64-byte
+buckets through addr2line, summed by outermost function, and by source line inside one function). Bench window,
+47,819 samples of the GS thread, which is busy 96% of a 47.7 ms frame. Shares of the thread (Confirmed):
+
+| Share | About ms a frame | What |
+|---|---|---|
+| 17.0% | 8 | system calls: GPU driver requests (SendSyncRequest, 7 to 8%: the command lists sent early, 27 a frame), waits (WaitSynchronization, 3 to 5%), locks (4%) |
+| 14.2% | 7 | `draw_batch` itself and its helpers; inside it `tex_source_hash` 2.5% (391 hashes a frame), no other part above 1.5% |
+| 13.0% | 6 | front end and GIF parser for what is still emulated (FlushBatch, Kick, registers, register lists) |
+| 11.3% | 5 | GS memory: texture uploads into it (2.05 MiB a frame), palette decode and copy, memory access hooks (2,283 a frame), comparisons |
+| 8.5% | 4 | memcpy (texture uploads, vertex data to GPU memory, strip records) |
+| 6.8% | 3 | strip records in the front end (first read of a record written on the VU thread's core) |
+| 2.7% | 1 | malloc and free |
+
+The renderer's own timers for the same window: draw 21.0 ms a frame (800 batches), of which GPU waits 2.5,
+memory access hooks 2.2, texture hashes 1.4, upload copies 1.9, decodes 0.3.
+
+Reading. No single item is large. `draw_batch` has no hot spot: the per-batch cost is spread over the whole
+function. The largest group that one change of design removes is the emulated texture memory: the game streams
+about 2 MiB of texture data a frame into GS memory, and uploads, hooks, hashes, palette work and their copies come
+to roughly 9 to 10 ms a frame. Textures of the race taken straight from guest memory (as slice N2 does for the
+menus' 8-bit and 4-bit images) would remove most of that; the 32-bit strips that N2 left out are the case to
+solve. Smaller items, each 1 to 3 ms: strip records at 24 bytes a vertex in place of 48 (packed on the VU thread,
+which has idle time now); fewer or cheaper early submissions; fewer allocations per batch.
+
+## Native race textures: study and design (2026-12-01, nothing built)
+
+Owner on 2026-12-01: "Yes, native textures".
+
+### What the race does with textures (Confirmed, race bench, `[upload-shapes]` of run GD)
+
+- Per frame the game sends four large images, each exactly once, always to the same place: 64x1536 at block
+  030c0, 64x1472 at 03500, 64x1312 at 02fc0, 64x1248 at 037e0, plus smaller ones (64x416 at 03b60, 64x320 at
+  02fc0, 64x224 at 036e0, 64x128 at 03000). Together about 1.6 MiB a frame, all 32-bit, 64 pixels wide, from x, y
+  = 0, whole pages.
+- These are not pictures. A 32-bit upload 64 wide is a plain copy into GS memory, page by page; the textures
+  drawn from that memory are 8-bit and 4-bit ones with their palettes, at addresses inside it.
+- The four areas overlap (02fc0 + 1,312 blocks reaches 034e0; 030c0 starts inside it), so within one frame the
+  game draws with one set, uploads the next over part of it, draws with that, and so on, and does the same next
+  frame with the same bytes (`[ring-byref] equal` about 30,000 per 600 frames).
+- The renderer already decodes almost nothing (0.3 ms a frame): it finds each texture in its GPU cache. What it
+  pays every frame is proving that: the bytes are copied into GS memory (`hostToLocal` and the copy into the GS
+  queue, about 2 MiB), 2,283 memory access hooks, and 391 hashes of texture bytes.
+
+### Design (Proposal)
+
+The bytes need not move at all when they are known to be the same as last time.
+
+1. **Content number.** The runtime's queue already has a 128-bit hash of every large payload it sends by replay
+   or by reference (`gs/queue.cpp`), computed off the GS thread. That number travels with the image data to the
+   GS thread (today only the bytes do).
+2. **Announced areas.** An upload that is 32-bit, 64 wide, whole pages and arrives with a content number is not
+   written into GS memory. The GS thread notes: these blocks hold content N, bytes at this place. Any later
+   ordinary write over a block ends the note for it (the exact-block comparison of the menu images, slice N2).
+3. **Textures by number.** A draw whose texture and palette lie wholly inside announced areas looks up its GPU
+   texture by (content number, offset in the area, format and size, palette's content number and offset). No
+   bytes are read: no hash, no copy.
+4. **Blocks on demand.** Whatever does need the bytes (a texture not yet in the cache, a palette load, a copy
+   inside GS memory, a read-back, a render target seeded from there) first writes the blocks it touches from the
+   noted bytes, 64 words a block through the page layout. GS memory is then exactly what it would have been.
+
+### Slices
+
+| Slice | Change | What it removes | Risk |
+|---|---|---|---|
+| T1 | Content number through the queue to the GS thread; texture cache key from it for textures inside one upload. The upload itself still happens | 391 hashes a frame (about 1.4 ms) | key wrong: a texture shows another's picture |
+| T2 | Announced areas and blocks on demand; the upload no longer writes GS memory | upload copies and hooks (about 6 ms more) | a reader of GS memory that does not ask first sees old bytes: every reader must be found (draw, palette load, transfers, target seeds, write-backs, display) |
+| T3 | The bytes stay in guest memory or the queue's arena and are not copied to the GS thread | the copy into the GS queue | bytes changed before they are read |
+
+T2 is the large one and the one with the gain; T1 is its base and can be checked on its own.
+
+### Open points
+
+- Where the noted bytes live until they are needed: the queue's arena gives places up, guest memory can be
+  rewritten. A store owned by the GS thread (one copy per content, kept across frames) is the safe form.
+- The palettes of an 8-bit texture are read at every TEX0 write today; with numbers, a palette already loaded
+  with the same number need not be read again.
+- The 1,120 draws of one 8x32 sprite a frame (frame 01a40, texture 03544) are a separate matter, not touched here.
+
+## Native race textures, slice T1 (build NX-2026-12-01-GE)
+
+**What changes.**
+- Queue (`gs/queue.cpp` of the runtime): every packet sent as a store, a replay or a reference carries a content
+  number, 64 bits made of both halves of its 128-bit hash. The consumer (the VU thread) exposes the number of the
+  payload it is handling (`gt4_ring_payload_id`; 0 for a plain packet or a reference found changed).
+- VU thread to GS thread (`switch/source/coregs_nx.cpp`): a GIF piece with a number is forwarded with the number
+  (`kGifIdFlag`); the GS thread makes number, bytes and length known while the piece is parsed.
+- Renderer (`WritebackDk::note_content`): when an upload has just been written whole from exactly those bytes and
+  is a plain copy into whole blocks (32-bit, one page wide, from 0, 0, whole pages), each block it filled is
+  noted with the number, the block's write stamp, and the upload's first block. A note holds only while the
+  block's write stamp is unchanged, so any later write ends it without further code.
+- `draw_batch`: a texture whose blocks (the range `tex_source_hash` reads) all carry one number from one upload
+  takes its source key from (number, offset, block count) and is not hashed.
+The upload itself still happens: GS memory is as before. Switch file `texids.off`; log `[tex-ids]`.
+
+**PC check (Confirmed).** `ring_dedupe_test` (300 rounds, by reference on): 28,479 packets carried a number, 1,036
+different numbers, none came with other bytes. The first form, one half of the hash, failed it (1,317 numbers
+with other bytes): each half of the queue's hash covers every other 16 bytes.
+
+**Expected.** About 1.4 ms a frame of hashing gone in the race. It is the base of slice T2, which carries the gain.
+
+Run GE (Confirmed, race bench, two replays): 21.10 and 21.23 frames a second (GD 20.94 and 20.96). Texture hashes
+391 -> 149 a frame, their time 1.41 -> 0.59 ms, `draw_batch` time 21.0 -> 20.4 ms a frame. Two textures in three
+are now found by number; the rest lie in uploads of another shape or across two uploads. About 11.5 uploads a
+frame are noted. The gain is the size of the hashing it removed; slice T2 is the one that removes the copies.

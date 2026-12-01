@@ -1520,6 +1520,14 @@ unsigned long long gt4_strip3d_backend[4] = {0, 0, 0, 0};  // batches, records, 
 int gt4_strip3d_flip = 0;    // 1 with `strip3d.flip`: the other winding is the front
 int gt4_strip3d_nocull = 0;  // 1 with `strip3d.nocull`: both sides drawn
 unsigned long long gt4_strip3d_mixed = 0;  // NX-2026-12-01-GD: batches drawn that held records and primitives
+// NX-2026-12-01-GE, native race textures, slice T1 (docs/switch/NATIVE-3D.md). The GIF piece the GS thread is
+// parsing has this content number (0: none), these bytes and this length (switch/source/coregs_nx.cpp).
+unsigned long long gt4_gs_piece_id = 0;
+const unsigned char *gt4_gs_piece_data = nullptr;
+unsigned long long gt4_gs_piece_bytes = 0;
+int gt4_tex_ids = 1;  // 0 with `texids.off`
+// Uploads noted with a number, blocks noted, textures keyed by number, textures hashed (totals).
+unsigned long long gt4_tex_id_stats[4] = {0, 0, 0, 0};
 // NX-2026-12-01-FW: 1 = a Z buffer drawn as 24-bit and as 32-bit is one depth buffer (see draw_batch); 0 with
 // `zmerge.off`. Counters: batches with a 24-bit Z buffer, with a 32-bit one, and changes of format on one buffer.
 int gt4_z_merge = 1;
@@ -2087,6 +2095,12 @@ struct WritebackDk::State {
   // TexMeta::clock. Before this every write walked all of tex_meta (up to 8192 entries, each with
   // a footprint computation) to set `stale`: about 300 transfers per frame in the race.
   std::vector<std::uint32_t> block_gen = std::vector<std::uint32_t>(16384u, 0u);
+  // NX-2026-12-01-GE: per GS block, the content number of the upload that last filled it whole, the value of
+  // block_gen when it did (the note holds only while block_gen still has that value: any later write to the
+  // block changes it), and the block where that upload began. See WritebackDk::note_content.
+  std::vector<std::uint64_t> block_id = std::vector<std::uint64_t>(16384u, 0u);
+  std::vector<std::uint32_t> block_id_gen = std::vector<std::uint32_t>(16384u, 0u);
+  std::vector<std::uint16_t> block_id_base = std::vector<std::uint16_t>(16384u, 0u);
   std::uint32_t write_clock = 1;
   // NX-2026-11-27-BC: memory accesses already handled since the last draw or seed. The hook's work
   // (write back dirty surfaces under the range, cut `seeded`, stamp the blocks) leaves nothing to
@@ -2858,7 +2872,7 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.colour_active = 0;
   std::fprintf(stderr, "[hw-dk] init: colour×%d and depth surfaces created\n", kColourSlots);
   // NX-2026-11-27-AR: says which build wrote a log (run AQ's log could not be told from AP's).
-  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-GD)\n");
+  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-GE)\n");
   for (auto &d : s.depth_slots) d.is_depth = true;
 
   const uint32_t tex_bytes = tex_class_mem(kTexClassCount) + 0x1000u; // last page: the white texel
@@ -3662,6 +3676,32 @@ bool WritebackDk::upload_unchanged(memory::LocalMemory &local, unsigned dbp, uns
   // The movie path keeps the upload shapes it reports; it is told as it would have been.
   gt4_movie_gpu_commit(0, dbp, dbw, psm, x, y, w, h);
   return true;
+#endif
+}
+
+// NX-2026-12-01-GE: an upload has just been written to GS memory whole. When its bytes are the piece the GS thread
+// is parsing, that piece has a content number, and the upload is a plain copy into whole blocks (32-bit, one page
+// wide, from 0, 0, whole pages: what the game uses to put a texture set's memory image in place), every block it
+// filled is noted with the number. A texture that lies in such blocks is then known by (number, offset) and its
+// bytes need not be hashed (draw_batch). Run GD, race: 391 texture hashes a frame, all finding the bytes of the
+// frame before.
+void WritebackDk::note_content(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                               const std::uint8_t *data, std::size_t bytes) {
+#if !defined(__SWITCH__)
+  (void)dbp, (void)dbw, (void)psm, (void)x, (void)y, (void)w, (void)h, (void)data, (void)bytes;
+#else
+  if (!gt4_tex_ids || !state_ || gt4_gs_piece_id == 0ull || data != gt4_gs_piece_data || bytes != gt4_gs_piece_bytes) return;
+  if (psm != hwgs::psm::kCt32 || dbw != 1u || x != 0u || y != 0u || w != 64u || h < 32u || (h & 31u) != 0u) return;
+  if (bytes != static_cast<std::size_t>(w) * h * 4u || gt4_gs_movie_data) return;
+  State &s = *state_;
+  for (unsigned i = 0; i < h; ++i) {  // 32 blocks a page, 32 rows a page: one block a row
+    const std::size_t block = (dbp + i) & 16383u;
+    s.block_id[block] = gt4_gs_piece_id;
+    s.block_id_gen[block] = s.block_gen[block];
+    s.block_id_base[block] = static_cast<std::uint16_t>(dbp & 16383u);
+  }
+  ++gt4_tex_id_stats[0];
+  gt4_tex_id_stats[1] += h;
 #endif
 }
 
@@ -5236,9 +5276,40 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
       meta_stale = true;
       ++stats_.tex_targeted_drops;
     }
+    // NX-2026-12-01-GE: a texture whose blocks were all filled by one upload with a content number, and not
+    // written since, is known by that number and its place in the upload (see note_content). The block range is
+    // the one tex_source_hash reads.
+    if (meta_stale && gt4_tex_ids) {
+      const uint32_t id_tw = 1u << std::min<uint32_t>(hwgs::tex0::Tw(ctx.tex0), 10u);
+      const uint32_t id_th = 1u << std::min<uint32_t>(hwgs::tex0::Th(ctx.tex0), 10u);
+      const uint32_t id_bw = std::max<uint32_t>(hwgs::tex0::Tbw(ctx.tex0), (id_tw + 63u) / 64u);
+      const uint32_t id_n = tex_footprint_blocks(hwgs::tex0::Psm(ctx.tex0), id_bw, id_th);
+      const uint32_t id_first = static_cast<uint32_t>(hwgs::tex0::Tbp0(ctx.tex0)) & 16383u;
+      const std::uint64_t id = s.block_id[id_first];
+      const std::uint16_t id_base = s.block_id_base[id_first];
+      bool known = id != 0ull && id_n != 0u;
+      for (uint32_t i = 0; i < id_n && known; ++i) {
+        const std::size_t block = (id_first + i) & 16383u;
+        known = s.block_id[block] == id && s.block_id_gen[block] == s.block_gen[block] && s.block_id_base[block] == id_base;
+      }
+      if (known) {
+        std::uint64_t h = id ^ (static_cast<std::uint64_t>((id_first - id_base) & 16383u) * 0x9E3779B97F4A7C15ull) ^
+                          (static_cast<std::uint64_t>(id_n) << 48);
+        h ^= h >> 29;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h = (0x544E554D00000000ull ^ h) | 1ull;
+        if (h == ameta.src_hash) ++g_prof.revalid;
+        ameta.src_hash = h;
+        ameta.stale = false;
+        ameta.clock = s.write_clock;
+        meta_stale = false;
+        ++gt4_tex_id_stats[2];
+      }
+    }
     if (meta_stale) {
       ProfScope prof_hash(g_prof.hash);
       ++g_prof.hashes;
+      ++gt4_tex_id_stats[3];
       const std::uint64_t h = tex_source_hash(local, ctx.tex0) | 1u;
       if (h == ameta.src_hash) ++g_prof.revalid;
       ameta.src_hash = h;

@@ -830,7 +830,7 @@ index 4ceb9e7..759710b 100644
  
  }
 diff --git a/runtime/src/gs/queue.cpp b/runtime/src/gs/queue.cpp
-index 316ff9c..e737c40 100644
+index 316ff9c..47160dc 100644
 --- a/runtime/src/gs/queue.cpp
 +++ b/runtime/src/gs/queue.cpp
 @@ -3,6 +3,7 @@
@@ -841,7 +841,7 @@ index 316ff9c..e737c40 100644
  #include <cstring>
  
  #ifdef __EMSCRIPTEN__
-@@ -17,6 +18,35 @@
+@@ -17,6 +18,43 @@
  #include <chrono>
  #include <thread>
  #endif
@@ -874,10 +874,18 @@ index 316ff9c..e737c40 100644
 +extern unsigned long long gt4_ring_byref_stats[3];
 +}
 +#endif
++#if defined(GT4_RING_DEDUPE)
++extern "C" {
++// NX-2026-12-01-GE: the content number (64 bits made of the 128-bit hash, lowest bit set) of the payload the VU
++// ring's consumer is handling, 0 when the packet has none. Valid on the consumer's thread from peek to pop.
++// The Switch port sends it on to the GS thread with a texture upload (switch/source/coregs_nx.cpp).
++unsigned long long gt4_ring_payload_id = 0;
++}
++#endif
  
  namespace ps2::gs::queue {
  
-@@ -24,7 +54,266 @@ namespace {
+@@ -24,7 +62,271 @@ namespace {
  
  constexpr std::uint64_t align16(std::uint64_t n) { return (n + 15) & ~15ull; }
  
@@ -1003,6 +1011,7 @@ index 316ff9c..e737c40 100644
 +bool g_dd_failed = false;
 +// Consumer side: the form of the packet peek() returned last, for pop().
 +std::uint32_t g_dd_peek_form = 0;
++bool g_dd_peek_changed = false;  // NX-2026-12-01-GE
 +std::uint64_t g_dd_peek_tail = ~0ull;
 +
 +#if !defined(__aarch64__)
@@ -1126,12 +1135,16 @@ index 316ff9c..e737c40 100644
 +        place = e.place;
 +        gt4_ring_dedupe_bytes[0] += bytes;
 +        if (e.streak < kTrustAfter && ++e.streak == kTrustAfter) e.trust_gen = g_dd_revoke.load(std::memory_order_relaxed);
++        ref_hash[0] = e.h0;  // NX-2026-12-01-GE: the content number of the packet (see gt4_ring_payload_id)
++        ref_hash[1] = e.h1;
 +        return kFormReplay;
 +    }
 +    e.streak = 0;
 +    e.place = place = dedupe_place(bytes, index);
 +    e.alloc = g_dd_serial;
 +    gt4_ring_dedupe_bytes[1] += bytes;
++    ref_hash[0] = h0;  // NX-2026-12-01-GE
++    ref_hash[1] = h1;
 +    return kFormStore;
 +}
 +#endif
@@ -1144,7 +1157,7 @@ index 316ff9c..e737c40 100644
  thread_local Role g_role = Role::Emulation;
  
  #if defined(__linux__) && !defined(__EMSCRIPTEN__)
-@@ -85,13 +374,33 @@ void Ring::start(std::size_t capacity) {
+@@ -85,13 +387,33 @@ void Ring::start(std::size_t capacity) {
  }
  
  void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) {
@@ -1181,7 +1194,7 @@ index 316ff9c..e737c40 100644
              if (pad) {
                  const Header wrap{kWrap, 0, 0, 0};
                  std::memcpy(buffer_.get() + pos, &wrap, sizeof wrap);
-@@ -102,13 +411,37 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
+@@ -102,13 +424,41 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
          producer_waiting_.store(1);
          if (head + pad + need - tail_.load() > capacity_) wait(freed_, seen);
      }
@@ -1191,7 +1204,11 @@ index 316ff9c..e737c40 100644
 +    const Header h{static_cast<std::uint32_t>(type) | form, bytes, arg0, arg1};
 +    std::memcpy(at, &h, sizeof h);
 +    if (form) {
-+        const std::uint32_t prefix[4] = {place, 0u, 0u, 0u};
++        // NX-2026-12-01-GE: words 2 and 3 carry the payload's content number, 64 bits made of its 128-bit hash.
++        // Both halves of the hash go into it: each half covers only half of the bytes (see dedupe_hash), and the
++        // PC test found one half alone naming different payloads.
++        const std::uint64_t content_number = ref_hash[0] ^ ((ref_hash[1] << 31) | (ref_hash[1] >> 33));
++        const std::uint32_t prefix[4] = {place, 0u, static_cast<std::uint32_t>(content_number), static_cast<std::uint32_t>(content_number >> 32)};
 +        std::memcpy(at + sizeof h, prefix, 16);
 +        if (form == kFormStore) copy_payload(at + sizeof h + 16, data, bytes);
 +        if (form == kFormRef) {
@@ -1221,7 +1238,7 @@ index 316ff9c..e737c40 100644
  }
  
  bool Ring::peek(Header &header, const std::uint8_t *&payload) {
-@@ -119,6 +452,42 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
+@@ -119,6 +469,51 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
          std::memcpy(&header, buffer_.get() + pos, sizeof header);
          if (header.type != kWrap) {
              payload = buffer_.get() + pos + sizeof header;
@@ -1229,9 +1246,11 @@ index 316ff9c..e737c40 100644
 +            // NX-2026-12-01-FI: see "Repeated payloads".
 +            if (this == &g_vu) {
 +                const std::uint32_t form = header.type & kFormMask;
++                std::uint64_t content = 0;  // NX-2026-12-01-GE
 +                if (form) {
 +                    std::uint32_t place;
 +                    std::memcpy(&place, payload, 4);
++                    std::memcpy(&content, payload + 8, 8);
 +                    if (form == kFormStore) {
 +                        payload += 16;
 +                        if (g_dd_peek_tail != tail) std::memcpy(g_dd_arena + place, payload, header.bytes);
@@ -1249,6 +1268,7 @@ index 316ff9c..e737c40 100644
 +                                std::memcpy(g_dd_arena + place, source, header.bytes);
 +                                g_dd_revoke.fetch_add(1, std::memory_order_relaxed);
 +                                ++gt4_ring_byref_stats[2];
++                                g_dd_peek_changed = true;  // NX-2026-12-01-GE: these bytes do not have the packet's hash
 +                            }
 +                        }
 +                        payload = g_dd_arena + place;
@@ -1257,6 +1277,12 @@ index 316ff9c..e737c40 100644
 +                    }
 +                    header.type &= ~kFormMask;
 +                }
++                // NX-2026-12-01-GE: the content number of the payload being handed out, 0 when it has none (a
++                // plain packet, or a reference found changed).
++                if (g_dd_peek_tail != tail) {
++                    gt4_ring_payload_id = form && !g_dd_peek_changed ? (content | 1ull) : 0ull;
++                    g_dd_peek_changed = false;
++                }
 +                g_dd_peek_form = form;
 +                g_dd_peek_tail = tail;
 +            }
@@ -1264,7 +1290,7 @@ index 316ff9c..e737c40 100644
              return true;
          }
          tail += capacity_ - pos;
-@@ -128,6 +497,19 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
+@@ -128,6 +523,23 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
  }
  
  void Ring::pop(const Header &header) {
@@ -1274,17 +1300,21 @@ index 316ff9c..e737c40 100644
 +        const std::uint64_t size = sizeof(Header) + 16u + (g_dd_peek_form == kFormReplay ? 0u : g_dd_peek_form == kFormRef ? 32u : align16(header.bytes));
 +        g_dd_peek_form = 0;
 +        g_dd_peek_tail = ~0ull;
++        gt4_ring_payload_id = 0;  // NX-2026-12-01-GE
 +        tail_.store(tail_.load(std::memory_order_relaxed) + size, std::memory_order_release);
 +        freed_.fetch_add(1);
 +        if (producer_waiting_.exchange(0)) notify(freed_);
 +        return;
 +    }
-+    if (this == &g_vu) g_dd_peek_tail = ~0ull;
++    if (this == &g_vu) {
++        g_dd_peek_tail = ~0ull;
++        gt4_ring_payload_id = 0;  // NX-2026-12-01-GE
++    }
 +#endif
      tail_.store(tail_.load(std::memory_order_relaxed) + sizeof(Header) + align16(header.bytes), std::memory_order_release);
      freed_.fetch_add(1);
      if (producer_waiting_.exchange(0)) notify(freed_);
-@@ -152,6 +534,27 @@ void Ring::wait_for_work(int timeout_ms) {
+@@ -152,6 +564,27 @@ void Ring::wait_for_work(int timeout_ms) {
      futex_wait(posted_, seen, timeout_ms);
  #else
      (void)seen;

@@ -37,6 +37,10 @@ extern unsigned long long gt4_strip3d_mixed;  // NX-2026-12-01-GD, writeback_dk.
 extern int gt4_gs_strip_mix;                   // hw_gs_registers.cpp
 extern int gt4_tex_ids;                        // NX-2026-12-01-GE, writeback_dk.cpp
 extern unsigned long long gt4_tex_id_stats[4];
+extern int gt4_tex_lazy;                       // NX-2026-12-01-GF, writeback_dk.cpp
+extern unsigned long long gt4_tex_lazy_stats[8];
+extern unsigned long long gt4_tex_lazy_cause[6];  // NX-2026-12-01-GG
+extern unsigned long long gt4_tex_hash_cause[2];
 }
 
 namespace {
@@ -143,6 +147,18 @@ void gt4_strip3d_report(unsigned long long frame) {
                gt4_strip3d_mixed);
   std::fprintf(stderr, "[tex-ids] f=%llu on=%d uploads noted=%llu blocks noted=%llu textures by number=%llu textures hashed=%llu\n",
                frame, gt4_tex_ids, gt4_tex_id_stats[0], gt4_tex_id_stats[1], gt4_tex_id_stats[2], gt4_tex_id_stats[3]);
+  std::fprintf(stderr,
+               "[tex-lazy] f=%llu on=%d uploads not written=%llu blocks=%llu written on demand=%llu ended by a whole write=%llu "
+               "contents kept=%llu given up=%llu MiB kept=%.1f no room=%llu\n",
+               frame, gt4_tex_lazy, gt4_tex_lazy_stats[0], gt4_tex_lazy_stats[1], gt4_tex_lazy_stats[2], gt4_tex_lazy_stats[3],
+               gt4_tex_lazy_stats[4], gt4_tex_lazy_stats[5], static_cast<double>(gt4_tex_lazy_stats[6]) / 1048576.0,
+               gt4_tex_lazy_stats[7]);
+  std::fprintf(stderr,
+               "[tex-lazy] f=%llu blocks written for: reads through the hook=%llu part writes=%llu texture hash=%llu "
+               "texture decode=%llu target rectangles=%llu other=%llu | textures hashed because: first block has no number=%llu "
+               "a later block differs=%llu\n",
+               frame, gt4_tex_lazy_cause[0], gt4_tex_lazy_cause[1], gt4_tex_lazy_cause[2], gt4_tex_lazy_cause[3],
+               gt4_tex_lazy_cause[4], gt4_tex_lazy_cause[5], gt4_tex_hash_cause[0], gt4_tex_hash_cause[1]);
   std::fprintf(stderr,
                "[strip3d] f=%llu check calls=%llu vertices=%llu "
                "xy same=%llu one=%llu more=%llu worst=%u z same=%llu near=%llu more=%llu worst=%u facing=%llu q=%llu colour=%llu fog=%llu xyzf=%llu\n",

@@ -402,3 +402,70 @@ Run GE (Confirmed, race bench, two replays): 21.10 and 21.23 frames a second (GD
 391 -> 149 a frame, their time 1.41 -> 0.59 ms, `draw_batch` time 21.0 -> 20.4 ms a frame. Two textures in three
 are now found by number; the rest lie in uploads of another shape or across two uploads. About 11.5 uploads a
 frame are noted. The gain is the size of the hashing it removed; slice T2 is the one that removes the copies.
+
+## Native race textures, slice T2 (build NX-2026-12-01-GF)
+
+**What changes.** An upload with a content number that is a plain copy into whole blocks (32-bit, one page wide,
+from 0, 0, whole pages) is announced as before (the access hook runs for the write: targets under it are handled,
+blocks are stamped) and then not written. `WritebackDk::lazy_upload` keeps its bytes, once per content number, in
+a store of the GS thread (96 MiB, least recently used given up) and marks each of its blocks as waiting.
+`wait_write` writes one waiting block (its 8x8 pixels, through the same `hostToLocal` the upload would have used)
+when something needs it:
+
+| Who touches GS memory | Where the waiting blocks are written first |
+|---|---|
+| transfers (uploads, copies inside GS memory, read-backs) and palette loads | `before_memory_access`, before any of its early returns; a write that covers a block whole only ends the wait |
+| a texture that is hashed or decoded | `settle_texture` in `draw_batch` |
+| a render target seeded from memory | `settle_rect` in the seed code |
+| pages of an upload copied to a target | `settle_rect` in `apply_newer_pages` |
+| a write-back of a target | `settle_rect` and the saved newer blocks in `flush_surfaces` |
+
+A texture found by its content number (slice T1) reads nothing. Switch file `texlazy.off`; log `[tex-lazy]`.
+
+**Also in GF, a hole of slice T1.** The access hook returns early for an access it has already handled since the
+last draw. A second write to the same blocks with no draw between was therefore not stamped, and a content note
+could outlive the bytes. A write now clears the notes of its range before that return, and wherever blocks are
+stamped.
+
+**What is not proven.** That the table above lists every reader. A reader that was missed sees the bytes the
+block held before the upload. No PC test covers this slice (the code is Switch-only).
+
+**Result of run GF (race bench, stock clock).** 21.19 fps (GE 21.10 and 21.23), scene_diff 0.6%, the owner saw
+nothing wrong in the race, the menus and the car select. Correct, no gain. All 34,471 uploads of the window were
+kept out of GS memory (13,429,920 blocks), 8,715,930 blocks ended their wait by a whole write and 4,712,777 were
+written on demand: about 1,571 blocks a frame. Per frame, `upload copy` fell from 1.92 to 0.66 ms and from 2.05 to
+0.50 MiB, but `hooks` rose from 2.10 to 2.90 ms, `tex hash` from 0.59 to 1.20 ms (149 textures hashed a frame, as
+in GE) and `flush` from 2.5 to 3.3 ms. The saved copy was paid back by blocks written one at a time through
+`hostToLocal`, and by the block lists built for every target rectangle.
+
+## Native race textures, slice T2 continued (build NX-2026-12-01-GG)
+
+No new conversion to native code; GG makes slice T2 pay and measures what still reads GS memory.
+
+- `wait_write` copies a block as 64 words in the block's own order. The order is read once, on the console, by
+  writing the pixels 0 to 63 into block 0 with `hostToLocal` and reading the words back (block 0 is saved and
+  restored). If that reading is not a permutation the old path is used and a line is logged.
+- `settle_rect` returns at once for a rectangle that ends below the lowest block that has ever waited (the frame
+  buffers lie below the texture memory).
+- `[tex-lazy] blocks written for:` counts the waiting blocks written by cause: a read through the access hook
+  (transfers and palette loads), a write of part of a block, a texture hashed, a texture decoded, a target
+  rectangle, other. The same line counts why a texture was hashed and not found by its content number: its first
+  block has no number, or a later block has none or another.
+
+**Not proven.** Which reader forces the 1,571 blocks a frame. My guess is the palette load at each TEX0 write
+(`ClutUnit::ProcessWrite` reads 4 blocks, and every upload over the palette marks it stale); the cause line of
+run GG decides it. If it is so, the next change lets a palette load be skipped when the content number and offset
+of its blocks equal those of the last load with the same key.
+
+**Result of run GG (race bench, stock clock).** 20.89 fps (GF 21.19, GE 21.10 and 21.23), scene_diff 0.6%, picture
+unchanged. No gain; the fast block write is safe but does not show in the frame time. The cause line over the
+window: of 4,712,777 blocks written on demand, 2,854,842 (61%) were written for a texture that was hashed,
+1,009,594 (21%) for a write of part of a block, 504,217 (11%) for a read through the access hook, 325,682 (7%) for
+a target rectangle and 18,442 for a decode. The guess above was wrong: palette loads are inside the 11% and are
+not the main reader. The main reader is the 149 textures a frame that are still hashed, and of those 114,578 had
+no content number on their first block and 49,140 had a later block without one or with another (uploads that are
+not plain whole-block copies, so they carry no number into the blocks).
+
+**Decision (2026-12-01).** GC, GD, GE, GF and GG moved the race bench from 20.65 to about 21 fps, inside or near
+the noise of 0.35 fps. Each attacked 1 to 2 ms of the GS thread's 47.5 ms a frame. Slice T2 stays as built (it is
+correct); no further builds on it. The cost is the GS packet path itself, so the next work is slice G5.

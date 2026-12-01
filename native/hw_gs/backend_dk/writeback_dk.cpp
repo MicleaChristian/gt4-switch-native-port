@@ -1528,6 +1528,18 @@ unsigned long long gt4_gs_piece_bytes = 0;
 int gt4_tex_ids = 1;  // 0 with `texids.off`
 // Uploads noted with a number, blocks noted, textures keyed by number, textures hashed (totals).
 unsigned long long gt4_tex_id_stats[4] = {0, 0, 0, 0};
+// NX-2026-12-01-GF, slice T2: uploads kept out of GS memory (see wait_write). 0 with `texlazy.off`.
+int gt4_tex_lazy = 1;
+// Uploads not written, their blocks, blocks written on demand, waits ended by a whole write, contents kept,
+// contents given up, bytes kept now, uploads written because no room was found.
+unsigned long long gt4_tex_lazy_stats[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+// NX-2026-12-01-GG: who had waiting blocks written: a read through the access hook (transfers, palette loads),
+// a write of part of a block, a texture hashed, a texture decoded, a target's rectangle (seed, pages, write-back),
+// a kept image given up. And why a texture was hashed and not found by number: its first block has no number,
+// a later block has none or another, the texture is a movie or guest image (not counted as hashed).
+unsigned long long gt4_tex_lazy_cause[6] = {0, 0, 0, 0, 0, 0};
+unsigned long long gt4_tex_hash_cause[2] = {0, 0};
+int gt4_tex_lazy_now = 5;  // the cause the next wait_write is counted under (index of gt4_tex_lazy_cause)
 // NX-2026-12-01-FW: 1 = a Z buffer drawn as 24-bit and as 32-bit is one depth buffer (see draw_batch); 0 with
 // `zmerge.off`. Counters: batches with a 24-bit Z buffer, with a 32-bit one, and changes of format on one buffer.
 int gt4_z_merge = 1;
@@ -2101,6 +2113,19 @@ struct WritebackDk::State {
   std::vector<std::uint64_t> block_id = std::vector<std::uint64_t>(16384u, 0u);
   std::vector<std::uint32_t> block_id_gen = std::vector<std::uint32_t>(16384u, 0u);
   std::vector<std::uint16_t> block_id_base = std::vector<std::uint16_t>(16384u, 0u);
+  // NX-2026-12-01-GF: per GS block, the kept image of the upload whose bytes the block waits for (null: the
+  // block holds its bytes), and how many blocks wait. The kept images, by content number.
+  std::vector<const std::uint8_t *> wait_src = std::vector<const std::uint8_t *>(16384u, nullptr);
+  std::uint32_t wait_blocks = 0;
+  std::uint32_t wait_low = 16384u;  // NX-2026-12-01-GG: no block below this one has ever waited
+  struct Content {
+    std::unique_ptr<std::uint8_t[]> bytes;
+    std::size_t size = 0;
+    std::uint64_t used = 0;
+  };
+  std::unordered_map<std::uint64_t, Content> contents;
+  std::size_t content_bytes = 0;
+  std::uint64_t content_clock = 0;
   std::uint32_t write_clock = 1;
   // NX-2026-11-27-BC: memory accesses already handled since the last draw or seed. The hook's work
   // (write back dirty surfaces under the range, cut `seeded`, stamp the blocks) leaves nothing to
@@ -2261,6 +2286,11 @@ bool fast_read32(const memory::LocalMemory &local, uint32_t base, uint32_t fbw, 
 
 // NX-2026-11-27-DG: copies the pending pages (see Surface::newer_pending) from memory to their
 // GPU images. No wait: the copies are queued like a seed (cover_surface).
+// NX-2026-12-01-GF: defined further down (see wait_write).
+void settle_blocks(State &s, memory::LocalMemory &local, std::uint32_t first, std::uint32_t count);
+void settle_rect(State &s, memory::LocalMemory &local, std::uint32_t psm_code, std::uint32_t base, std::uint32_t bw,
+                 std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h);
+
 void apply_newer_pages(State &s, DkGpuStats &stats, const memory::LocalMemory &local) {
   if (!s.newer_pending_any) return;
   s.newer_pending_any = false;
@@ -2286,6 +2316,8 @@ void apply_newer_pages(State &s, DkGpuStats &stats, const memory::LocalMemory &l
         s.begin_recording();
       }
       std::uint32_t words[64 * 32];
+      settle_rect(s, const_cast<memory::LocalMemory &>(local), c.psm_code, static_cast<uint32_t>(c.view.basePointer), c.fbw,
+                  static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), rw, rh);  // NX-2026-12-01-GF
       if (!fast_read32(local, static_cast<uint32_t>(c.view.basePointer), c.fbw, static_cast<uint32_t>(r.x0),
                        static_cast<uint32_t>(r.y0), rw, rh, words))
         local.readRect(c.view, static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), rw, rh, words);
@@ -2472,6 +2504,10 @@ bool flush_surfaces(State &s, DkGpuStats &stats, memory::LocalMemory &local, uns
     }
     // NX-2026-11-27-DL: blocks an upload replaced and the GPU copy does not hold yet: memory is
     // newer there (or about to be), so the write-back must not change it. Saved and put back.
+    // NX-2026-12-01-GF: the write-back writes part of the blocks under it; those that wait get their bytes first.
+    settle_rect(s, local, surf.psm_code, static_cast<uint32_t>(surf.view.basePointer), surf.fbw, static_cast<uint32_t>(r.x0),
+                static_cast<uint32_t>(r.y0), rw, rh);
+    for (const Surface::NewerRegion &e : surf.newer_pending) settle_blocks(s, local, e.block, e.blocks);
     static std::vector<std::uint8_t> newer_saved;
     newer_saved.clear();
     for (const Surface::NewerRegion &e : surf.newer_pending) {
@@ -2534,6 +2570,178 @@ bool tex_key_overlaps(const TexKey &k, uint32_t block, uint32_t blocks) {
                                   tex_footprint_blocks(hwgs::tex0::Psm(k.tex0), bw, th));
 }
 
+
+// NX-2026-12-01-GF, native race textures, slice T2 (docs/switch/NATIVE-3D.md): uploads that are not written.
+//
+// An upload with a content number that is a plain copy into whole blocks (the shape note_content takes) is not
+// written into GS memory. Its bytes are kept, once per content, in a store of the GS thread, and every block it
+// would have filled is marked as waiting: State::wait_src points at the kept image, State::block_id_base is the
+// upload's first block. A block that waits is written (wait_write: the 8x8 pixels of that block, through the same
+// hostToLocal the upload would have used) before anything reads it or writes part of it:
+//   - a transfer or a palette load: WritebackDk::before_memory_access, before any of its early returns; a write
+//     that covers a block whole (gt4_gs_write_info.exact_*) only ends the wait;
+//   - a texture that has to be hashed or decoded: draw_batch;
+//   - a render target seeded from memory, pages of an upload copied to a target, a write-back of a target:
+//     settle_rect at those places.
+// A texture found by its content number (slice T1) reads nothing, so in a race, where the game sends the same
+// sets over the same memory every frame, most of these bytes never reach GS memory at all.
+// `texlazy.off` turns it off. Counters: gt4_tex_lazy_stats.
+#if defined(__SWITCH__)
+constexpr std::size_t kContentBudget = 96u << 20;  // bytes of kept upload images
+
+// The 8x8 cell (bx, by) of a 32-bit page that block k of the page holds (inverse of the GS block order).
+const std::uint8_t *page_cell_of_block() {
+  static std::uint8_t cells[32][2];
+  static bool made = false;
+  if (!made) {
+    static const std::uint8_t kTable[4][8] = {{0, 1, 4, 5, 16, 17, 20, 21},
+                                              {2, 3, 6, 7, 18, 19, 22, 23},
+                                              {8, 9, 12, 13, 24, 25, 28, 29},
+                                              {10, 11, 14, 15, 26, 27, 30, 31}};
+    for (std::uint8_t by = 0; by < 4; ++by)
+      for (std::uint8_t bx = 0; bx < 8; ++bx) {
+        cells[kTable[by][bx]][0] = bx;
+        cells[kTable[by][bx]][1] = by;
+      }
+    made = true;
+  }
+  return &cells[0][0];
+}
+
+// NX-2026-12-01-GG: where each of the 64 words of a 32-bit block comes from in its 8x8 pixels (pixel index y * 8 +
+// x). Found once by writing the pixels 0 to 63 into block 0 with hostToLocal and reading the block's words, so it
+// is that function's own order. Run GF: 1,571 blocks a frame were written one at a time through hostToLocal and
+// cost more than the uploads they replaced (hooks 2.1 -> 2.9 ms, texture hash 0.59 -> 1.20 ms a frame).
+const std::uint8_t *block_word_order(memory::LocalMemory &local) {
+  static std::uint8_t order[64];
+  static bool made = false;
+  if (!made) {
+    const auto psm = memory::decodePsm(hwgs::psm::kCt32);
+    std::uint8_t saved[256];
+    std::uint8_t *block0 = local.bytes().data();
+    std::memcpy(saved, block0, 256);
+    std::uint32_t pixels[64];
+    for (std::uint32_t i = 0; i < 64u; ++i) pixels[i] = i;
+    bool ok = false;
+    if (psm) {
+      memory::hostToLocal(local, memory::BufferView{0u, 1u, *psm}, memory::TransferRect{0u, 0u, 8u, 8u},
+                          std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(pixels), sizeof pixels));
+      std::uint32_t words[64];
+      std::memcpy(words, block0, 256);
+      bool seen[64] = {};
+      ok = true;
+      for (std::uint32_t i = 0; i < 64u; ++i) {
+        if (words[i] >= 64u || seen[words[i]]) ok = false;
+        else seen[words[i]] = true;
+        order[i] = static_cast<std::uint8_t>(words[i] & 63u);
+      }
+    }
+    std::memcpy(block0, saved, 256);
+    if (!ok) {
+      for (std::uint32_t i = 0; i < 64u; ++i) order[i] = 255;  // not usable: wait_write takes the slow way
+      std::fprintf(stderr, "[tex-lazy] the word order of a block could not be read; blocks are written through hostToLocal\n");
+    }
+    made = true;
+  }
+  return order;
+}
+
+// Writes one waiting block into GS memory and ends its wait.
+void wait_write(State &s, memory::LocalMemory &local, std::uint32_t block) {
+  const std::uint8_t *image = s.wait_src[block];
+  if (!image) return;
+  s.wait_src[block] = nullptr;
+  --s.wait_blocks;
+  const std::uint32_t base = s.block_id_base[block];
+  const std::uint32_t rel = (block - base) & 16383u;
+  const std::uint32_t page = rel / 32u;
+  const std::uint8_t *cell = page_cell_of_block() + (rel % 32u) * 2u;
+  const std::uint32_t x0 = cell[0] * 8u, y0 = page * 32u + cell[1] * 8u;
+  std::uint32_t pixels[64];
+  for (std::uint32_t y = 0; y < 8u; ++y)
+    std::memcpy(pixels + y * 8u, image + (static_cast<std::size_t>(y0 + y) * 64u + x0) * 4u, 32);
+  ++gt4_tex_lazy_stats[2];
+  ++gt4_tex_lazy_cause[gt4_tex_lazy_now];
+  const std::uint8_t *order = block_word_order(local);
+  if (order[0] != 255u) {
+    std::uint32_t words[64];
+    for (std::uint32_t i = 0; i < 64u; ++i) words[i] = pixels[order[i]];
+    std::memcpy(local.bytes().data() + static_cast<std::size_t>(block) * 256u, words, 256);
+    return;
+  }
+  const auto psm = memory::decodePsm(hwgs::psm::kCt32);
+  if (!psm) return;
+  memory::hostToLocal(local, memory::BufferView{base, 1u, *psm}, memory::TransferRect{x0, y0, 8u, 8u},
+                      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(pixels), sizeof pixels));
+}
+
+// Before a read of blocks [first, first + count), or a write of part of them.
+void settle_blocks(State &s, memory::LocalMemory &local, std::uint32_t first, std::uint32_t count) {
+  if (s.wait_blocks == 0u) return;
+  const std::uint32_t n = std::min<std::uint32_t>(count, 16384u);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    const std::uint32_t block = (first + i) & 16383u;
+    if (s.wait_src[block]) wait_write(s, local, block);
+  }
+}
+
+// The same for the blocks of a rectangle of a buffer.
+void settle_rect(State &s, memory::LocalMemory &local, std::uint32_t psm_code, std::uint32_t base, std::uint32_t bw,
+                 std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) {
+  if (s.wait_blocks == 0u) return;
+  // NX-2026-12-01-GG: nothing waits below block wait_low (the frame buffers lie below the texture memory), and a
+  // buffer never reaches below its own base: no list of blocks is needed for such a rectangle. Run GF: flush
+  // 2.5 -> 3.3 ms a frame.
+  {
+    const std::uint32_t page_rows = (psm_code == hwgs::psm::kCt16 || psm_code == hwgs::psm::kCt16S || psm_code == hwgs::psm::kZ16 ||
+                                     psm_code == hwgs::psm::kZ16S)
+                                        ? 64u
+                                        : 32u;
+    const std::uint64_t end = static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>((y + h + page_rows - 1u) / page_rows) *
+                                                                   std::max<std::uint32_t>(bw, 1u) * 32u;
+    if (end <= s.wait_low && end <= 16384u) return;
+  }
+  const int cause_before = gt4_tex_lazy_now;
+  gt4_tex_lazy_now = 4;
+  struct Restore {
+    int value;
+    ~Restore() { gt4_tex_lazy_now = value; }
+  } restore{cause_before};
+  static std::vector<std::uint32_t> blocks;
+  if (gt4_guest_img::g_blocks_of_rect && gt4_guest_img::g_blocks_of_rect(psm_code, base, bw, x, y, w, h, blocks, 16384u)) {
+    for (const std::uint32_t block : blocks)
+      if (s.wait_src[block & 16383u]) wait_write(s, local, block & 16383u);
+  } else {
+    settle_blocks(s, local, 0u, 16384u);  // a shape the exact function does not handle: everything that waits
+  }
+}
+
+// Blocks [first, first + count) are about to be written whole: a wait there ends without the write.
+void wait_drop(State &s, std::uint32_t first, std::uint32_t count) {
+  if (s.wait_blocks == 0u) return;
+  const std::uint32_t n = std::min<std::uint32_t>(count, 16384u);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    const std::uint32_t block = (first + i) & 16383u;
+    if (s.wait_src[block]) {
+      s.wait_src[block] = nullptr;
+      --s.wait_blocks;
+      ++gt4_tex_lazy_stats[3];
+    }
+  }
+}
+#endif
+
+#if defined(__SWITCH__)
+// NX-2026-12-01-GF: before the bytes of a texture are read (the block range tex_source_hash reads).
+void settle_texture(State &s, memory::LocalMemory &local, std::uint64_t tex0) {
+  if (s.wait_blocks == 0u) return;
+  const uint32_t tw = 1u << std::min<uint32_t>(hwgs::tex0::Tw(tex0), 10u);
+  const uint32_t th = 1u << std::min<uint32_t>(hwgs::tex0::Th(tex0), 10u);
+  const uint32_t bw = std::max<uint32_t>(hwgs::tex0::Tbw(tex0), (tw + 63u) / 64u);
+  settle_blocks(s, local, static_cast<uint32_t>(hwgs::tex0::Tbp0(tex0)), tex_footprint_blocks(hwgs::tex0::Psm(tex0), bw, th));
+}
+#endif
+
 // NX-2026-11-27-T: drop only textures whose SLM footprint overlaps [block, block+blocks).
 // S wiped the whole 12 MiB cache on every flush: car select re-decoded every texture each batch.
 // NX-2026-11-27-AV: marks stale instead of dropping (see State::TexMeta).
@@ -2543,7 +2751,10 @@ void invalidate_textures_overlapping(State &s, uint32_t block, uint32_t blocks, 
   (void)stats;
   const std::uint32_t stamp = ++s.write_clock;
   const std::uint32_t n = std::min<uint32_t>(blocks, 16384u);
-  for (std::uint32_t i = 0; i < n; ++i) s.block_gen[(block + i) & 16383u] = stamp;
+  for (std::uint32_t i = 0; i < n; ++i) {
+    s.block_gen[(block + i) & 16383u] = stamp;
+    s.block_id[(block + i) & 16383u] = 0;  // NX-2026-12-01-GF
+  }
 }
 
 bool tex_written_since(const State &s, std::uint64_t tex0, std::uint32_t clock) {
@@ -2700,6 +2911,8 @@ void cover_surface(State &s, DkGpuStats &stats, Surface &surf, const Rect &area_
         words = fix_tmp.data();
       }
       cover_bytes += bytes;
+      settle_rect(s, const_cast<memory::LocalMemory &>(local), surf.psm_code, static_cast<uint32_t>(surf.view.basePointer),
+                  surf.fbw, static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0), rw, rh);  // NX-2026-12-01-GF
       if (!((surf.psm_code == hwgs::psm::kCt32 || ct24) &&
             fast_read32(local, static_cast<uint32_t>(surf.view.basePointer), surf.fbw, static_cast<uint32_t>(r.x0),
                         static_cast<uint32_t>(r.y0), rw, rh, words)))
@@ -2872,7 +3085,7 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.colour_active = 0;
   std::fprintf(stderr, "[hw-dk] init: colour×%d and depth surfaces created\n", kColourSlots);
   // NX-2026-11-27-AR: says which build wrote a log (run AQ's log could not be told from AP's).
-  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-GE)\n");
+  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-GG)\n");
   for (auto &d : s.depth_slots) d.is_depth = true;
 
   const uint32_t tex_bytes = tex_class_mem(kTexClassCount) + 0x1000u; // last page: the white texel
@@ -3373,6 +3586,31 @@ void WritebackDk::before_memory_access(memory::LocalMemory &local, std::uint32_t
   State &s = *state_;
   ProfScope prof_hook(g_prof.hook);
   ++g_prof.hooks;
+  // NX-2026-12-01-GF: blocks that wait for their bytes (see wait_write). A read needs them written. A write
+  // ends the wait of the blocks it covers whole and needs the others written first. A write also ends the
+  // content notes of slice T1 for its range, here and not only where the blocks are stamped: the list of
+  // accesses already seen (below) lets a second write to the same range return early.
+  if (write) {
+    std::uint32_t whole_first = 0, whole_count = 0;
+    if (gt4_gs_write_info.valid) {
+      whole_first = gt4_gs_write_info.exact_first;
+      whole_count = gt4_gs_write_info.exact_blocks;
+    }
+    const std::uint32_t n = std::min<std::uint32_t>(blocks, 16384u);
+    for (std::uint32_t i = 0; i < n; ++i) {
+      const std::uint32_t b = (block + i) & 16383u;
+      s.block_id[b] = 0;
+      if (s.wait_src[b] && !(b >= whole_first && b < whole_first + whole_count)) {
+        gt4_tex_lazy_now = 1;
+        wait_write(s, local, b);
+      }
+    }
+    if (whole_count) wait_drop(s, whole_first, whole_count);
+  } else {
+    gt4_tex_lazy_now = 0;
+    settle_blocks(s, local, block, blocks);
+  }
+  gt4_tex_lazy_now = 5;
   // NX-2026-11-28-DR
   if (gt4_tr_state == 2 && block + blocks > 0x3700u && gt4_tr_lines < 4000u) {
     ++gt4_tr_lines;
@@ -3702,6 +3940,64 @@ void WritebackDk::note_content(unsigned dbp, unsigned dbw, unsigned psm, unsigne
   }
   ++gt4_tex_id_stats[0];
   gt4_tex_id_stats[1] += h;
+#endif
+}
+
+// NX-2026-12-01-GF: see wait_write. Called for an upload that has been announced (the access hook has run for the
+// write) and not yet written. True: its bytes are kept and its blocks wait; the caller leaves the write out.
+bool WritebackDk::lazy_upload(memory::LocalMemory &local, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y,
+                              unsigned w, unsigned h, const std::uint8_t *data, std::size_t bytes) {
+#if !defined(__SWITCH__)
+  (void)local, (void)dbp, (void)dbw, (void)psm, (void)x, (void)y, (void)w, (void)h, (void)data, (void)bytes;
+  return false;
+#else
+  if (!gt4_tex_lazy || !gt4_tex_ids || !ready_ || !state_) return false;
+  if (gt4_gs_piece_id == 0ull || data != gt4_gs_piece_data || bytes != gt4_gs_piece_bytes) return false;
+  if (psm != hwgs::psm::kCt32 || dbw != 1u || x != 0u || y != 0u || w != 64u || h < 32u || (h & 31u) != 0u) return false;
+  if (bytes != static_cast<std::size_t>(w) * h * 4u || gt4_gs_movie_data || dbp + h > 16384u) return false;
+  State &s = *state_;
+  auto found = s.contents.find(gt4_gs_piece_id);
+  if (found == s.contents.end()) {
+    // Room: the least recently used contents go, after the blocks that still wait for them are written.
+    while (s.content_bytes + bytes > kContentBudget && !s.contents.empty()) {
+      auto oldest = s.contents.begin();
+      for (auto it = s.contents.begin(); it != s.contents.end(); ++it)
+        if (it->second.used < oldest->second.used) oldest = it;
+      const std::uint8_t *from = oldest->second.bytes.get(), *to = from + oldest->second.size;
+      if (s.wait_blocks != 0u)
+        for (std::uint32_t b = 0; b < 16384u; ++b)
+          if (s.wait_src[b] >= from && s.wait_src[b] < to) wait_write(s, local, b);
+      s.content_bytes -= oldest->second.size;
+      s.contents.erase(oldest);
+      ++gt4_tex_lazy_stats[5];
+    }
+    State::Content content;
+    content.bytes.reset(new (std::nothrow) std::uint8_t[bytes]);
+    if (!content.bytes) {
+      ++gt4_tex_lazy_stats[7];
+      return false;
+    }
+    std::memcpy(content.bytes.get(), data, bytes);
+    content.size = bytes;
+    s.content_bytes += bytes;
+    found = s.contents.emplace(gt4_gs_piece_id, std::move(content)).first;
+    ++gt4_tex_lazy_stats[4];
+  } else if (found->second.size != bytes) {
+    return false;
+  }
+  found->second.used = ++s.content_clock;
+  const std::uint8_t *image = found->second.bytes.get();
+  for (unsigned i = 0; i < h; ++i) {
+    const std::size_t block = (dbp + i) & 16383u;
+    if (!s.wait_src[block]) ++s.wait_blocks;
+    s.wait_src[block] = image;
+    if (block < s.wait_low) s.wait_low = static_cast<std::uint32_t>(block);
+    s.block_id_base[block] = static_cast<std::uint16_t>(dbp & 16383u);
+  }
+  ++gt4_tex_lazy_stats[0];
+  gt4_tex_lazy_stats[1] += h;
+  gt4_tex_lazy_stats[6] = s.content_bytes;
+  return true;
 #endif
 }
 
@@ -5288,9 +5584,11 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
       const std::uint64_t id = s.block_id[id_first];
       const std::uint16_t id_base = s.block_id_base[id_first];
       bool known = id != 0ull && id_n != 0u;
+      if (!known) ++gt4_tex_hash_cause[0];
       for (uint32_t i = 0; i < id_n && known; ++i) {
         const std::size_t block = (id_first + i) & 16383u;
         known = s.block_id[block] == id && s.block_id_gen[block] == s.block_gen[block] && s.block_id_base[block] == id_base;
+        if (!known) ++gt4_tex_hash_cause[1];
       }
       if (known) {
         std::uint64_t h = id ^ (static_cast<std::uint64_t>((id_first - id_base) & 16383u) * 0x9E3779B97F4A7C15ull) ^
@@ -5310,6 +5608,9 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
       ProfScope prof_hash(g_prof.hash);
       ++g_prof.hashes;
       ++gt4_tex_id_stats[3];
+      gt4_tex_lazy_now = 2;
+      settle_texture(s, local, ctx.tex0);  // NX-2026-12-01-GF: the bytes are read
+      gt4_tex_lazy_now = 5;
       const std::uint64_t h = tex_source_hash(local, ctx.tex0) | 1u;
       if (h == ameta.src_hash) ++g_prof.revalid;
       ameta.src_hash = h;
@@ -5347,6 +5648,11 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
       // Axis gate aligns with pixel::texture_axis_usable (log2 <= 10 → 1024). NX-2026-11-13-E:
       // do not soft-draw 1×1 white on TME reject — count Reject::Texture and skip the batch.
       // NX-2026-11-27-CT: the movie picture comes from the decoder, not from GS memory.
+      if (!movie_hit && !guest_area) {
+        gt4_tex_lazy_now = 3;
+        settle_texture(s, local, ctx.tex0);  // NX-2026-12-01-GF: the bytes are read
+        gt4_tex_lazy_now = 5;
+      }
       const bool decoded_ok = movie_hit ? movie_fill_texture(local, decoded, tw, th, hwgs::tex0::Psm(ctx.tex0), batch.state.env.texa)
                               : guest_area ? guest_fill_texture(*guest_area, clut, ctx.tex0, decoded, tw, th, hwgs::tex0::Psm(ctx.tex0), batch.state.env.texa)
                                         : decode_texture(batch, local, clut, decoded, tw, th);

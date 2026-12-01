@@ -25,6 +25,8 @@
 extern "C" {
 extern int (*gt4_gs_upload_same_hook)(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
                                       const unsigned char *data, size_t bytes);
+extern int (*gt4_gs_lazy_upload_hook)(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                                      const unsigned char *data, unsigned long long bytes);  // NX-2026-12-01-GF, cpuref_memory.cpp
 extern void (*gt4_gs_upload_done_hook)(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
                                        const unsigned char *data, size_t bytes);
 }
@@ -40,6 +42,12 @@ int upload_same(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y
   if (!g_same_wb || !g_same_cpu) return 0;
   gt4::perf::Scope flush(gt4::perf::kGsFlush);
   return g_same_wb->upload_unchanged(g_same_cpu->Memory().Local(), dbp, dbw, psm, x, y, w, h, data, bytes) ? 1 : 0;
+}
+// NX-2026-12-01-GF: see WritebackDk::lazy_upload.
+int lazy_upload(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                const unsigned char *data, unsigned long long bytes) {
+  if (!g_same_wb || !g_same_cpu) return 0;
+  return g_same_wb->lazy_upload(g_same_cpu->Memory().Local(), dbp, dbw, psm, x, y, w, h, data, static_cast<std::size_t>(bytes)) ? 1 : 0;
 }
 void upload_done(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
                  const unsigned char *data, size_t bytes) {
@@ -159,6 +167,7 @@ bool Backend::init(const Options &options, std::string &error) {
     g_same_cpu = cpu;
     gt4_gs_upload_same_hook = upload_same;
     gt4_gs_upload_done_hook = upload_done;
+    gt4_gs_lazy_upload_hook = lazy_upload;  // NX-2026-12-01-GF
   }
   s.report.device_name = "deko3d (Switch)";
   s.report.vendor_id = 0x10DE; // Tegra X1

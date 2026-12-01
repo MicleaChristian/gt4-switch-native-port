@@ -162,6 +162,12 @@ extern "C" {
 int gt4_gs_movie_data = 0;
 int (*gt4_gs_movie_commit_hook)(int flagged, unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w,
                                 unsigned h) = nullptr;
+// NX-2026-12-01-GF, native race textures, slice T2: asked after the write was announced (NotifyWrite) and before
+// the bytes go into local memory. Returning 1 means the hook keeps the bytes itself and writes the blocks when
+// something reads them (WritebackDk::lazy_upload); the write here is then left out. Null everywhere but on the
+// Switch.
+int (*gt4_gs_lazy_upload_hook)(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h,
+                               const unsigned char *data, unsigned long long bytes) = nullptr;
 }
 
 void LocalMemorySink::CommitUpload(const UploadCommit& commit, const uint8_t* bytes, size_t byteCount) {
@@ -174,6 +180,12 @@ void LocalMemorySink::CommitUpload(const UploadCommit& commit, const uint8_t* by
     const auto psm = memory::decodePsm(commit.dpsm);
     if (!psm) {
         return;  // invalid PSM: the transfer is dropped (counted by the front end's rules)
+    }
+    if (gt4_gs_lazy_upload_hook && !commit.partial &&
+        gt4_gs_lazy_upload_hook(commit.dbp, commit.dbw, commit.dpsm, commit.dsax, commit.dsay, commit.rrw, commit.rrh, bytes,
+                                byteCount)) {
+        ++uploadCount;
+        return;  // NX-2026-12-01-GF
     }
     const memory::BufferView destination{commit.dbp, commit.dbw, *psm};
     const memory::TransferRect rect{commit.dsax, commit.dsay, commit.rrw, commit.rrh};

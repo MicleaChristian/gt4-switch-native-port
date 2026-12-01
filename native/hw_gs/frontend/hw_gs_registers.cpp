@@ -70,6 +70,9 @@ void (*gt4_gs_native_marker_hook)(std::uint64_t data) = nullptr;
 // on the Switch.
 const void *(*gt4_gs_strip_fetch_hook)(std::uint32_t number) = nullptr;
 int gt4_gs_strip_gpu = 0;
+// NX-2026-12-01-GI: copies the vertex data of the record just fetched (a record that names a kept piece is
+// fetched without it). Returns 0 when the record is gone.
+int (*gt4_gs_strip_data_hook)(std::uint32_t number) = nullptr;
 int gt4_gs_strip_mix = 1;  // NX-2026-12-01-GD: 1 = records and primitives may share a batch (FrontEnd::NativeStrip)
 unsigned long long gt4_gs_strip_counts[4] = {0, 0, 0, 0};  // records drawn by the renderer, by the front end, batches, dropped
 }

@@ -52,6 +52,11 @@ struct Head {
     float scale[4] = {};                 // VF25
     float offset[4] = {};                // VF26
     std::uint32_t data_at = 0;           // in a batch: where the record's vertex data starts in the batch's bytes
+    // NX-2026-12-01-GI, slice G5a: a record whose vertex data is a kept piece (see switch/source/strip3d_nx.cpp).
+    // `piece` is the piece's first vertex in the kept arrays plus one, 0 for a record that carries its data.
+    std::uint32_t piece = 0;
+    float box[6] = {};                   // the piece's positions: lowest x, y, z, then highest
+    float st[4] = {};                    // its texture coordinates: s low, t low, s high, t high
 };
 struct Record : Head {
     // Positions (x, y, z, unused), then texture coordinates (s, t, unused, unused), then colours (four 32-bit
@@ -135,11 +140,11 @@ inline void transform(const Record &record, ScreenVertex *out) { transform(recor
 // around it were 8.5% of the GS thread. The range can be wider than the vertices', never narrower: the window
 // coordinates are a projective map of the positions, which keeps the box's corners around everything in it
 // while every corner is in front of the viewer.
-inline bool box_bounds(const Head &record, const std::uint8_t *data, std::int32_t &x0, std::int32_t &y0, std::int32_t &x1,
-                       std::int32_t &y1, float st[4]) {
+// NX-2026-12-01-GI: the box of a record's positions in object space (lo, hi) and the range of its texture
+// coordinates (s low, t low, s high, t high), from one pass over the vertices. False for a record without vertices.
+inline bool scan_box(const Head &record, const std::uint8_t *data, float lo[3], float hi[3], float st[4]) {
     const std::uint32_t n = record.vertices < kMaxVertices ? record.vertices : kMaxVertices;
     if (n == 0u) return false;
-    float lo[3], hi[3];
     std::memcpy(lo, data, 12);
     std::memcpy(hi, data, 12);
     const std::uint8_t *coordinates = data + static_cast<std::size_t>(record.vertices) * 16u;
@@ -159,6 +164,12 @@ inline bool box_bounds(const Head &record, const std::uint8_t *data, std::int32_
         st[2] = c[0] > st[2] ? c[0] : st[2];
         st[3] = c[1] > st[3] ? c[1] : st[3];
     }
+    return true;
+}
+
+// The eight corners of a box in object space through the record's matrix: the range of window coordinates.
+inline bool corner_bounds(const Head &record, const float lo[3], const float hi[3], std::int32_t &x0, std::int32_t &y0,
+                          std::int32_t &x1, std::int32_t &y1) {
     const float *m = record.matrix;
     bool first = true;
     for (int corner = 0; corner < 8; ++corner) {
@@ -185,6 +196,20 @@ inline bool box_bounds(const Head &record, const std::uint8_t *data, std::int32_
         if (iy > y1) y1 = iy;
     }
     return true;
+}
+
+inline bool box_bounds(const Head &record, const std::uint8_t *data, std::int32_t &x0, std::int32_t &y0, std::int32_t &x1,
+                       std::int32_t &y1, float st[4]) {
+    float lo[3], hi[3];
+    if (!scan_box(record, data, lo, hi, st)) return false;
+    return corner_bounds(record, lo, hi, x0, y0, x1, y1);
+}
+
+// NX-2026-12-01-GI: the same for a record that names a kept piece: its box and range were found when the piece
+// was kept, so no vertex is read.
+inline bool piece_bounds(const Head &record, std::int32_t &x0, std::int32_t &y0, std::int32_t &x1, std::int32_t &y1, float st[4]) {
+    std::memcpy(st, record.st, 16);
+    return corner_bounds(record, record.box, record.box + 3, x0, y0, x1, y1);
 }
 
 // NX-2026-12-01-FV: the range of the window coordinates (1/16 pixel, before XYOFFSET) of a record's vertices, by

@@ -1513,6 +1513,9 @@ struct StripParams {
   float depth[4];
   float misc[4];
 };
+// NX-2026-12-01-GI: the kept pieces' arrays. NX-2026-12-01-GJ: twice the size, used as two halves (strip3d_nx.cpp):
+// 16 MiB an array, 48 MiB in all.
+constexpr std::uint32_t kPieceVertices = 1024u * 1024u;
 constexpr uint32_t kStripParamsBytes = DK_UNIFORM_BUF_ALIGNMENT;
 static_assert(sizeof(StripParams) <= kStripParamsBytes);
 extern "C" {
@@ -1533,6 +1536,9 @@ int gt4_tex_lazy = 1;
 // Uploads not written, their blocks, blocks written on demand, waits ended by a whole write, contents kept,
 // contents given up, bytes kept now, uploads written because no room was found.
 unsigned long long gt4_tex_lazy_stats[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+// NX-2026-12-01-GI, switch/source/strip3d_nx.cpp: where the VU thread keeps pieces.
+unsigned char *gt4_piece_arena[3] = {nullptr, nullptr, nullptr};
+unsigned gt4_piece_capacity = 0;
 // NX-2026-12-01-GG: who had waiting blocks written: a read through the access hook (transfers, palette loads),
 // a write of part of a block, a texture hashed, a texture decoded, a target's rectangle (seed, pages, write-back),
 // a kept image given up. And why a texture was hashed and not found by number: its first block has no number,
@@ -2046,6 +2052,8 @@ struct WritebackDk::State {
   DkShader vshader{};
   DkShader strip_vshader{};  // NX-2026-12-01-FT
   DkMemBlock strip_ubo_mem = nullptr;
+  DkMemBlock piece_mem = nullptr;  // NX-2026-12-01-GI: the kept pieces' three vertex arrays (strip3d_nx.cpp)
+  void *owned_piece = nullptr;
   void *owned_strip_ubo = nullptr;
   DkShader fshader{};
   Surface colour[kColourSlots];
@@ -3085,7 +3093,7 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.colour_active = 0;
   std::fprintf(stderr, "[hw-dk] init: colour×%d and depth surfaces created\n", kColourSlots);
   // NX-2026-11-27-AR: says which build wrote a log (run AQ's log could not be told from AP's).
-  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-GG)\n");
+  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-GJ)\n");
   for (auto &d : s.depth_slots) d.is_depth = true;
 
   const uint32_t tex_bytes = tex_class_mem(kTexClassCount) + 0x1000u; // last page: the white texel
@@ -3158,6 +3166,18 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   }
   s.strip_ubo_mem = create_memblock(s.device, kStripParamsBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
                                     &s.owned_strip_ubo, error, "strip ubo");
+  // NX-2026-12-01-GI, slice G5a: memory for kept pieces, written by the VU thread, read by the GPU only.
+  if (s.strip_ubo_mem) {
+    s.piece_mem = create_memblock(s.device, kPieceVertices * 48u, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                  &s.owned_piece, error, "kept pieces");
+    if (s.piece_mem) {
+      unsigned char *cpu = static_cast<unsigned char *>(dkMemBlockGetCpuAddr(s.piece_mem));
+      gt4_piece_capacity = kPieceVertices;
+      for (std::uint32_t i = 0; i < 3u; ++i) gt4_piece_arena[i] = cpu + static_cast<std::size_t>(i) * kPieceVertices * 16u;
+    } else {
+      std::fprintf(stderr, "[hw-dk] no memory for kept pieces: every strip record carries its vertices\n");
+    }
+  }
   if (!s.strip_ubo_mem) {
     shutdown();
     return false;
@@ -4395,6 +4415,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     unsigned r = 0, g = 0, b = 0, a = 0;
     if (!batch.strips.empty()) {
       for (const gt4::strip3d::Head &record : batch.strips) {
+        if (record.piece != 0u) continue;  // NX-2026-12-01-GI: its vertices are not in the batch
         gt4::strip3d::ScreenVertex screen[gt4::strip3d::kMaxVertices];
         gt4::strip3d::transform(record, batch.stripData.data() + record.data_at, screen);
         for (std::uint32_t k = 0; k < record.vertices; ++k) {
@@ -5854,7 +5875,11 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   // memory the primitives use. `vert_units` is that space in GpuVert units.
   const bool strip_batch = !batch.strips.empty();
   uint32_t strip_total = 0;
-  for (const gt4::strip3d::Head &record : batch.strips) strip_total += record.vertices;
+  uint32_t strip_all = 0;  // NX-2026-12-01-GI: with the vertices of kept pieces, which are not copied here
+  for (const gt4::strip3d::Head &record : batch.strips) {
+    strip_all += record.vertices;
+    if (record.piece == 0u) strip_total += record.vertices;
+  }
   // NX-2026-12-01-GD: a batch may hold records and primitives; batch.segments is then the draw order, and
   // seg_verts the vertices each run of primitives became (first, count in `verts`; 0, 0 for a run of records).
   static std::vector<std::pair<uint32_t, uint32_t>> seg_verts;
@@ -5871,7 +5896,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   }
   const std::size_t vert_units =
       verts.size() + (strip_batch ? (static_cast<std::size_t>(strip_total) * 48u + 32u) / sizeof(GpuVert) + 2u : 0u);
-  if (strip_total == 0u && verts.empty()) return true;
+  if (strip_all == 0u && verts.empty()) return true;
   if (vert_units > s.vert_capacity) {
     ++stats_.rejects[static_cast<int>(Reject::Other)];
     return true; // drop oversized batch rather than soft-draw
@@ -5901,6 +5926,10 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     uint32_t at = 0;
     for (const gt4::strip3d::Head &record : batch.strips) {
       const uint32_t n = record.vertices;
+      if (record.piece != 0u) {  // NX-2026-12-01-GI: drawn from the kept arrays
+        strip_first.push_back(record.piece - 1u);
+        continue;
+      }
       strip_first.push_back(at);
       const std::uint8_t *data = batch.stripData.data() + record.data_at;
       std::memcpy(positions + at * 16u, data, n * 16u);
@@ -5920,7 +5949,12 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     // (kMaxListOps) still holds.
     uint32_t strips_in_batch = 0;
     for (const gt4::strip3d::Head &record : batch.strips) strips_in_batch += record.strips;
-    s.list_ops += static_cast<uint32_t>(batch.strips.size()) + strips_in_batch / 4u;
+    const uint32_t record_ops = static_cast<uint32_t>(batch.strips.size()) + strips_in_batch / 4u;
+    s.list_ops += record_ops;
+    // NX-2026-12-01-GJ: these operations count for the command memory's limit only, not for the early
+    // submissions. Run GI: 86,043 early submissions, about 40 a race frame where run DX had 6, since the
+    // records' operations reached kEagerOps seven times as fast; system calls were 18% of the GS thread.
+    s.eager_mark += record_ops;
   }
   s.max_list_ops = std::max(s.max_list_ops, s.list_ops);
   DkImageView colour_view, depth_view;
@@ -5962,10 +5996,12 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
 
   int bound_kind = 0;    // 1: primitives, 2: strip records
   int bound_front = -1;  // the winding bound for strip records, see draw_strips
+  int bound_source = -1; // NX-2026-12-01-GI: the vertex arrays bound for strip records: 0 this batch's, 1 the kept pieces'
   const auto bind_strips = [&]() {
     if (bound_kind == 2) return;
     bound_kind = 2;
     bound_front = -1;
+    bound_source = -1;
     const DkShader *strip_shaders[] = {&s.strip_vshader, &s.fshader};
     dkCmdBufBindShaders(s.cmdbuf, DkStageFlag_GraphicsMask, strip_shaders, 2);
     // NX-2026-12-01-FT: three vertex buffers of 16 bytes a vertex.
@@ -5977,8 +6013,6 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     DkVtxBufferState strip_buffers[3] = {{16, 0}, {16, 0}, {16, 0}};
     dkCmdBufBindVtxAttribState(s.cmdbuf, strip_attrs, 3);
     dkCmdBufBindVtxBufferState(s.cmdbuf, strip_buffers, 3);
-    for (uint32_t i = 0; i < 3u; ++i)
-      dkCmdBufBindVtxBuffer(s.cmdbuf, i, dkMemBlockGetGpuAddr(s.data_mem) + strip_bytes0 + i * strip_total * 16u, strip_total * 16u);
     dkCmdBufBindUniformBuffer(s.cmdbuf, DkStage_Vertex, 0, dkMemBlockGetGpuAddr(s.strip_ubo_mem), kStripParamsBytes);
   };
   const auto bind_prims = [&]() {
@@ -6014,6 +6048,17 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
          record_index < first_record + record_count && record_index < batch.strips.size(); ++record_index) {
       const gt4::strip3d::Head &record = batch.strips[record_index];
       const uint32_t first = strip_first[record_index];
+      const int source = record.piece != 0u ? 1 : 0;
+      if (source != bound_source) {
+        bound_source = source;
+        for (uint32_t i = 0; i < 3u; ++i) {
+          if (source == 1)
+            dkCmdBufBindVtxBuffer(s.cmdbuf, i, dkMemBlockGetGpuAddr(s.piece_mem) + i * kPieceVertices * 16u, kPieceVertices * 16u);
+          else
+            dkCmdBufBindVtxBuffer(s.cmdbuf, i, dkMemBlockGetGpuAddr(s.data_mem) + strip_bytes0 + i * strip_total * 16u,
+                                  strip_total * 16u);
+        }
+      }
       StripParams sp{};
       std::memcpy(sp.matrix, record.matrix, sizeof(sp.matrix));
       std::memcpy(sp.limit, record.limit, sizeof(sp.limit));
@@ -6138,13 +6183,13 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   if (uses_depth) ++stats_.depth_batches;
   stats_.batches++;
   stats_.draws++;
-  stats_.vertices += strip_total + verts.size();
+  stats_.vertices += strip_all + verts.size();
   if (strip_batch && !verts.empty()) ++gt4_strip3d_mixed;
   if (strip_batch) {
     ++gt4_strip3d_backend[0];
     gt4_strip3d_backend[1] += batch.strips.size();
     for (const gt4::strip3d::Head &record : batch.strips) gt4_strip3d_backend[2] += record.strips;
-    gt4_strip3d_backend[3] += strip_total;
+    gt4_strip3d_backend[3] += strip_all;
   }
   return true;
 #endif

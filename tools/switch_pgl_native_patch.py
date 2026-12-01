@@ -10,6 +10,7 @@ unit then returns to its caller. Returning false runs the game's own code unchan
 
   guest 0x004A4F48  one image upload into the texture list  -> gt4_pgl_tex_upload_hook   (unit_00E9.cpp)
   guest 0x00499508  upload the images of a texture set      -> gt4_pgl_texset_upload_hook (unit_00E6.cpp)
+  guest 0x0049D308  draw a 3D shape                         -> gt4_pgl_shape_hook         (unit_00E7.cpp)
 
 A second kind of hook is a plain call at a label, for a point inside a function. It may not read guest registers
 (at a label they are in the unit's locals):
@@ -36,6 +37,11 @@ FILES = {
         "bool gt4_pgl_texset_upload_hook(ps2::Cpu &c);\nvoid gt4_pgl_texset_uploaded();\n",
         {0x00499508: "gt4_pgl_texset_upload_hook"},
         {0x00499788: "gt4_pgl_texset_uploaded"},
+    ),
+    "unit_00E7.cpp": (
+        "bool gt4_pgl_shape_hook(ps2::Cpu &c);\n",
+        {0x0049D308: "gt4_pgl_shape_hook"},
+        {},
     ),
 }
 

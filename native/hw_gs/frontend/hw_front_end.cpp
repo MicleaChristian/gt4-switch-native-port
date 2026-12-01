@@ -452,6 +452,7 @@ void FrontEnd::StripRun(const StripVertex* vertices, size_t count) {
 extern "C" {
 extern void (*gt4_gs_native_marker_hook)(std::uint64_t data);  // hw_gs_registers.cpp
 extern const void *(*gt4_gs_strip_fetch_hook)(std::uint32_t number);  // NX-2026-12-01-FT, hw_gs_registers.cpp
+extern int (*gt4_gs_strip_data_hook)(std::uint32_t number);  // NX-2026-12-01-GI
 extern int gt4_gs_strip_gpu;
 extern int gt4_gs_strip_mix;  // NX-2026-12-01-GD
 extern unsigned long long gt4_gs_strip_counts[4];
@@ -483,6 +484,11 @@ void FrontEnd::NativeStrip(uint32_t number) {
     const bool direct = gt4_gs_strip_gpu != 0 && static_cast<PrimType>(prim & 7u) == PrimType::TriangleStrip &&
                         Bit(prim, primbit::kIip) && !Fst(prim) && (record->xyzf != 0u || !Bit(prim, primbit::kFge));
     if (!direct) {
+        // NX-2026-12-01-GI: this path reads the vertices; a record of a kept piece came without them.
+        if (record->piece != 0u && (gt4_gs_strip_data_hook == nullptr || gt4_gs_strip_data_hook(number) == 0)) {
+            ++gt4_gs_strip_counts[3];
+            return;
+        }
         gt4::strip3d::ScreenVertex screen[gt4::strip3d::kMaxVertices];
         StripVertex vertices[gt4::strip3d::kMaxVertices];
         gt4::strip3d::transform(*record, screen);
@@ -519,7 +525,9 @@ void FrontEnd::NativeStrip(uint32_t number) {
     PixelRect recordRect = scissorRect;
     {
         int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        if (gt4::strip3d::box_bounds(*record, record->data, x0, y0, x1, y1, stRange)) {
+        const bool known = record->piece != 0u ? gt4::strip3d::piece_bounds(*record, x0, y0, x1, y1, stRange)
+                                               : gt4::strip3d::box_bounds(*record, record->data, x0, y0, x1, y1, stRange);
+        if (known) {
             const int32_t offsetX = static_cast<int32_t>(BitRange(ctx.xyoffset, 0, 15));
             const int32_t offsetY = static_cast<int32_t>(BitRange(ctx.xyoffset, 32, 47));
             const PixelRect raw{((x0 - offsetX) >> 4) - 1, ((y0 - offsetY) >> 4) - 1, ((x1 - offsetX) >> 4) + 1,
@@ -595,7 +603,9 @@ void FrontEnd::NativeStrip(uint32_t number) {
         gt4::strip3d::Head head = *record;
         head.data_at = static_cast<uint32_t>(batch_.stripData.size());
         batch_.strips.push_back(head);
-        batch_.stripData.insert(batch_.stripData.end(), record->data, record->data + static_cast<size_t>(record->vertices) * 48u);
+        if (record->piece == 0u) {  // NX-2026-12-01-GI: a kept piece's vertices are in GPU memory already
+            batch_.stripData.insert(batch_.stripData.end(), record->data, record->data + static_cast<size_t>(record->vertices) * 48u);
+        }
     }
     ++gt4_gs_strip_counts[0];
 }

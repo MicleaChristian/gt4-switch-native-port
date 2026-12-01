@@ -21,6 +21,7 @@ extern int gt4_strip3d_clip;  // NX-2026-12-01-GB
 extern int gt4_gs_strip_mix;  // NX-2026-12-01-GD, native/hw_gs/frontend/hw_gs_registers.cpp
 extern int gt4_tex_ids;       // NX-2026-12-01-GE, native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_tex_lazy;      // NX-2026-12-01-GF
+extern int gt4_pieces;        // NX-2026-12-01-GI, switch/source/strip3d_nx.cpp
 extern int gt4_strip3d_flip, gt4_strip3d_nocull;  // native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_z_merge;                           // NX-2026-12-01-FW, writeback_dk.cpp
 extern int gt4_zt_state;                          // NX-2026-12-01-FX, writeback_dk.cpp: depth trace of one frame
@@ -32,6 +33,10 @@ namespace gt4::pgl_native {
 void start();
 void vblank(std::uint64_t frame);
 }
+namespace gt4::pgl_shape {      // NX-2026-12-01-GH: switch/source/pgl_shape_nx.cpp
+void vblank(std::uint64_t frame);
+}
+extern "C" int gt4_shape_census;
 namespace gt4::census {         // NX-2026-12-01-FM: switch/source/census_nx.cpp
 void enable(const char *dir, const char *build_id);
 void vblank(std::uint64_t vblank, std::uint64_t bench_first, bool trigger);
@@ -308,6 +313,7 @@ void switch_host_vblank() {
     zt_released = !both;
   }
   gt4::pgl_native::vblank(frame);  // NX-2026-12-01-FO: the order channel's counters
+  gt4::pgl_shape::vblank(frame);   // NX-2026-12-01-GH: what the shape draws carry
   gt4_strip3d_report(frame);       // NX-2026-12-01-FT
   if (g_bench.finished()) {
     gt4_nx_bench_ended = 1;
@@ -654,6 +660,8 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     std::fprintf(stderr, "[gt4-switch] pglnative.off found: the native graphics layer is off\n");
   }
   gt4::pgl_native::start();
+  // NX-2026-12-01-GH: measurement at the shape draw (pgl_shape_nx.cpp, docs/switch/NATIVE-3D.md, slice G5).
+  if (std::filesystem::exists(std::filesystem::path(app) / "shapecensus.off")) gt4_shape_census = 0;
   // NX-2026-12-01-FT: native 3D path, slice G1 (strip3d_nx.cpp, docs/switch/NATIVE-3D.md).
   {
     const std::filesystem::path dir(app);
@@ -664,6 +672,7 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     if (std::filesystem::exists(dir / "strip3d.nomix")) gt4_gs_strip_mix = 0;
     if (std::filesystem::exists(dir / "texids.off")) gt4_tex_ids = 0;
     if (std::filesystem::exists(dir / "texlazy.off")) gt4_tex_lazy = 0;
+    if (std::filesystem::exists(dir / "pieces.off")) gt4_pieces = 0;
     std::fprintf(stderr, "[gt4-switch] textures: by content number=%d, uploads kept out of GS memory=%d\n", gt4_tex_ids, gt4_tex_lazy);
     if (std::filesystem::exists(dir / "strip3d.flip")) gt4_strip3d_flip = 1;
     if (std::filesystem::exists(dir / "strip3d.nocull")) gt4_strip3d_nocull = 1;

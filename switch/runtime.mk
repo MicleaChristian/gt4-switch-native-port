@@ -40,7 +40,7 @@ COREGS_OBJS := \
   $(BUILD)/hw_batch.o $(BUILD)/hw_front_end.o \
   $(BUILD)/hw_gs_pixel.o $(BUILD)/hw_gs_display.o \
   $(BUILD)/coregs_nx.o $(BUILD)/race_display.o $(BUILD)/perf_nx.o $(BUILD)/input_recording.o $(BUILD)/census_nx.o \
-  $(BUILD)/pgl_native_nx.o $(BUILD)/strip3d_nx.o
+  $(BUILD)/pgl_native_nx.o $(BUILD)/strip3d_nx.o $(BUILD)/pgl_shape_nx.o
 
 # Switch headers included by patched donor sources, CoreGS and the app. Objects that miss one of these
 # keep stale slot numbers or struct layouts, so every runtime/CoreGS/app object depends on all of them.
@@ -186,6 +186,9 @@ $(BUILD)/coregs_nx.o: source/coregs_nx.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 
 $(BUILD)/pgl_native_nx.o: source/pgl_native_nx.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
+
+$(BUILD)/pgl_shape_nx.o: source/pgl_shape_nx.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 
 $(BUILD)/strip3d_nx.o: source/strip3d_nx.cpp $(HW_GS)/frontend/hw_strip3d.hpp | $(BUILD)

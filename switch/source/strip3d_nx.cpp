@@ -27,6 +27,17 @@ int gt4_strip3d_clip = 1;  // NX-2026-12-01-GB, slice G3: 0 with `strip3d.noclip
 int gt4_strip3d_skip = 1;  // NX-2026-12-01-FZ, slice G2: 0 with `strip3d.loop` (the VU thread runs the vertex loop of every call)
 // native/hw_gs/frontend/hw_gs_registers.cpp
 extern const void *(*gt4_gs_strip_fetch_hook)(std::uint32_t number);
+extern int (*gt4_gs_strip_data_hook)(std::uint32_t number);  // NX-2026-12-01-GI
+// NX-2026-12-01-GI, slice G5a (docs/switch/NATIVE-3D.md): kept pieces. Run GH: the model data behind every shape
+// draw is the same from frame to frame, yet about 36,000 vertices a frame went to the GS thread as records of 48
+// bytes a vertex and were copied there twice. A record's vertex data that has been seen before is now kept once,
+// in three arrays in GPU memory that the renderer made (positions, texture coordinates, colours; 16 bytes a
+// vertex each), and later records with the same data only name it. The VU thread writes the arrays; the GS
+// thread never reads a kept piece's vertices. Data is kept at its second sighting, so vertex data that changes
+// every frame (lit colours) is never kept. `pieces.off` next to the program turns it off.
+int gt4_pieces = 1;
+extern unsigned char *gt4_piece_arena[3];  // made by the renderer (writeback_dk.cpp); null until then
+extern unsigned gt4_piece_capacity;        // vertices each array holds
 extern int gt4_gs_strip_gpu;                       // 1: the renderer transforms; 0 with `strip3d.cpu`
 extern unsigned long long gt4_gs_strip_counts[4];  // records to the renderer, through the front end, batches, dropped
 // native/hw_gs/backend_dk/writeback_dk.cpp
@@ -58,6 +69,115 @@ std::atomic<std::uint64_t> g_vertices{0};     // VU thread writes
 std::atomic<std::uint32_t> g_clip_taken{0}, g_clip_declined{0};  // VU thread writes: strips of the program with clipping
 gt4::strip3d::Check g_check;                  // VU thread writes
 
+// VU thread only, except the counters.
+struct PieceEntry {
+  std::uint64_t k0 = 0, k1 = 0;  // both 0: free
+  std::uint32_t piece = 0;       // 0: seen once; else first vertex in the arrays plus one
+  float box[6] = {};
+  float st[4] = {};
+};
+constexpr std::uint32_t kPieceSlots = 1u << 16;
+PieceEntry g_piece_table[kPieceSlots];
+std::uint32_t g_piece_used = 0;  // vertices written to the half of the arrays in use
+// NX-2026-12-01-GJ: run GI filled the arrays before the race began (menus and car select keep pieces too) and
+// a third of the race's records found no room. The arrays are now used as two halves. When the half in use
+// is full, the table is emptied and keeping goes on in the other half; pieces are kept again at their second
+// sighting. Records already sent still name the old half, which is not written again before the new half is
+// full as well: far more records later than the ring of records or a frame of the GPU holds.
+std::uint32_t g_piece_half = 0;  // 0 or 1
+std::atomic<std::uint64_t> g_piece_turns{0};
+std::atomic<std::uint64_t> g_piece_hits{0}, g_piece_first{0}, g_piece_kept{0}, g_piece_no_room{0}, g_piece_no_slot{0};
+std::atomic<std::uint64_t> g_piece_hit_vertices{0};
+
+inline std::uint64_t mix64(std::uint64_t h) {
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCDull;
+  h ^= h >> 33;
+  h *= 0xC4CEB9FE1A85EC53ull;
+  return h ^ (h >> 33);
+}
+
+// Names the record's vertex data as a kept piece, or notes it for the next time.
+void piece_lookup(Record &slot) {
+  slot.piece = 0;
+  if (!gt4_pieces || !gt4_piece_arena[0] || slot.vertices == 0u) return;
+  const std::uint32_t n = slot.vertices;
+  std::uint64_t a = 0x9E3779B97F4A7C15ull ^ n, b = 0xD6E8FEB86659FD93ull ^ slot.strips;
+  for (std::uint32_t i = 0; i < slot.strips && i < gt4::strip3d::kMaxStrips; ++i) {
+    a = mix64(a ^ slot.count[i]);
+    b = (b ^ slot.count[i]) * 0x9FB21C651E98DF25ull;
+  }
+  const std::uint8_t *p = slot.data;
+  for (std::uint32_t words = n * 6u; words != 0u; --words, p += 8) {
+    std::uint64_t w;
+    std::memcpy(&w, p, 8);
+    a = (a ^ w) * 0xFF51AFD7ED558CCDull;
+    a ^= a >> 29;
+    b = (b + w) * 0x9FB21C651E98DF25ull;
+    b ^= b >> 31;
+  }
+  a = mix64(a);
+  b = mix64(b);
+  if ((a | b) == 0ull) a = 1ull;
+  PieceEntry *found = nullptr, *free_slot = nullptr, *once = nullptr;
+  for (std::uint32_t probe = 0; probe < 8u; ++probe) {
+    PieceEntry &e = g_piece_table[(static_cast<std::uint32_t>(a) + probe) & (kPieceSlots - 1u)];
+    if (e.k0 == a && e.k1 == b) {
+      found = &e;
+      break;
+    }
+    if ((e.k0 | e.k1) == 0ull) {
+      if (!free_slot) free_slot = &e;
+    } else if (e.piece == 0u && !once) {
+      once = &e;
+    }
+  }
+  if (!found) {
+    PieceEntry *target = free_slot ? free_slot : once;  // data seen once and not again gives its place up
+    if (!target) {
+      g_piece_no_slot.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    target->k0 = a;
+    target->k1 = b;
+    target->piece = 0;
+    g_piece_first.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  if (found->piece == 0u) {
+    const std::uint32_t half = gt4_piece_capacity / 2u;
+    if (g_piece_used + n > half) {
+      // The other half from here on. This record travels with its vertices; its data is noted as seen once.
+      for (PieceEntry &e : g_piece_table) e = PieceEntry{};
+      g_piece_half ^= 1u;
+      g_piece_used = 0;
+      g_piece_turns.fetch_add(1, std::memory_order_relaxed);
+      g_piece_no_room.fetch_add(1, std::memory_order_relaxed);
+      PieceEntry &e = g_piece_table[static_cast<std::uint32_t>(a) & (kPieceSlots - 1u)];
+      e.k0 = a;
+      e.k1 = b;
+      return;
+    }
+    const std::uint32_t at = g_piece_half * half + g_piece_used;
+    float lo[3], hi[3];
+    if (!gt4::strip3d::scan_box(slot, slot.data, lo, hi, found->st)) return;
+    std::memcpy(found->box, lo, 12);
+    std::memcpy(found->box + 3, hi, 12);
+    for (std::uint32_t i = 0; i < 3u; ++i)
+      std::memcpy(gt4_piece_arena[i] + static_cast<std::size_t>(at) * 16u, slot.data + static_cast<std::size_t>(n) * 16u * i,
+                  static_cast<std::size_t>(n) * 16u);
+    found->piece = at + 1u;
+    g_piece_used += n;
+    g_piece_kept.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    g_piece_hits.fetch_add(1, std::memory_order_relaxed);
+    g_piece_hit_vertices.fetch_add(n, std::memory_order_relaxed);
+  }
+  slot.piece = found->piece;
+  std::memcpy(slot.box, found->box, sizeof slot.box);
+  std::memcpy(slot.st, found->st, sizeof slot.st);
+}
+
 const void *fetch(std::uint32_t number) {
   g_seen.fetch_add(1, std::memory_order_relaxed);
   const Record &slot = g_ring[number & (kRecords - 1u)];
@@ -69,12 +189,21 @@ const void *fetch(std::uint32_t number) {
   // NX-2026-12-01-GC: the head and the bytes of the record's vertices, not the whole slot.
   static_cast<gt4::strip3d::Head &>(g_taken) = slot;
   if (g_taken.vertices > gt4::strip3d::kMaxVertices) g_taken.vertices = 0;
-  std::memcpy(g_taken.data, slot.data, static_cast<std::size_t>(g_taken.vertices) * 48u);
+  // NX-2026-12-01-GI: a record that names a kept piece is drawn without its vertex data.
+  if (g_taken.piece == 0u) std::memcpy(g_taken.data, slot.data, static_cast<std::size_t>(g_taken.vertices) * 48u);
   if (__atomic_load_n(&slot.number, __ATOMIC_ACQUIRE) != number || g_taken.number != number) {
     g_lost.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
   }
   return &g_taken;
+}
+
+// GS thread, NX-2026-12-01-GI: the vertex data of the record just fetched, for a path that reads vertices.
+int fetch_data(std::uint32_t number) {
+  const Record &slot = g_ring[number & (kRecords - 1u)];
+  if (g_taken.number != number || __atomic_load_n(&slot.number, __ATOMIC_ACQUIRE) != number) return 0;
+  std::memcpy(g_taken.data, slot.data, static_cast<std::size_t>(g_taken.vertices) * 48u);
+  return __atomic_load_n(&slot.number, __ATOMIC_ACQUIRE) == number ? 1 : 0;
 }
 
 }  // namespace
@@ -111,6 +240,7 @@ std::uint32_t gt4_strip3d_put(const std::uint8_t *vu_memory, std::uint32_t base,
   __atomic_store_n(&slot.number, 0u, __ATOMIC_RELEASE);
   gt4::strip3d::fill(slot, vu_memory, base, first, vertices, strips, registers, tag);
   slot.clip = kind != 0u ? 1u : 0u;
+  piece_lookup(slot);  // NX-2026-12-01-GI
   if (output && (number & 15u) == 0u) gt4::strip3d::check(slot, output, g_check);
   __atomic_store_n(&slot.number, number, __ATOMIC_RELEASE);
   g_sent.store(number, std::memory_order_relaxed);
@@ -126,6 +256,7 @@ void gt4_strip3d_check(std::uint32_t number, const std::uint8_t *output) {
 
 void gt4_strip3d_install(int gpu) {
   gt4_gs_strip_fetch_hook = fetch;
+  gt4_gs_strip_data_hook = fetch_data;
   gt4_gs_strip_gpu = gpu;
 }
 
@@ -143,6 +274,16 @@ void gt4_strip3d_report(unsigned long long frame) {
                static_cast<unsigned long long>(g_vertices.load(std::memory_order_relaxed)), gt4_gs_strip_counts[0],
                gt4_gs_strip_counts[1], gt4_gs_strip_counts[2], gt4_gs_strip_counts[3], gt4_strip3d_backend[0],
                gt4_strip3d_backend[1], gt4_strip3d_backend[2], gt4_strip3d_backend[3]);
+  std::fprintf(stderr,
+               "[pieces] f=%llu on=%d records that named a kept piece=%llu (vertices=%llu) data seen for the first time=%llu "
+               "pieces kept=%llu vertices kept=%u of %u (half %u, changes of half=%llu) no room=%llu no table slot=%llu\n",
+               frame, gt4_pieces, static_cast<unsigned long long>(g_piece_hits.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_piece_hit_vertices.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_piece_first.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_piece_kept.load(std::memory_order_relaxed)), g_piece_used, gt4_piece_capacity / 2u,
+               g_piece_half, static_cast<unsigned long long>(g_piece_turns.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_piece_no_room.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_piece_no_slot.load(std::memory_order_relaxed)));
   std::fprintf(stderr, "[strip3d] f=%llu mix=%d batches with records and primitives=%llu\n", frame, gt4_gs_strip_mix,
                gt4_strip3d_mixed);
   std::fprintf(stderr, "[tex-ids] f=%llu on=%d uploads noted=%llu blocks noted=%llu textures by number=%llu textures hashed=%llu\n",

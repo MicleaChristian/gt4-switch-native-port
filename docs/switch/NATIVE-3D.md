@@ -469,3 +469,128 @@ not plain whole-block copies, so they carry no number into the blocks).
 **Decision (2026-12-01).** GC, GD, GE, GF and GG moved the race bench from 20.65 to about 21 fps, inside or near
 the noise of 0.35 fps. Each attacked 1 to 2 ms of the GS thread's 47.5 ms a frame. Slice T2 stays as built (it is
 correct); no further builds on it. The cost is the GS packet path itself, so the next work is slice G5.
+
+## Slice G5, step 0: what a shape draw carries (build NX-2026-12-01-GH, measurement only)
+
+**Why first.** Slices G1 to G3 already replaced the strip packets by records, so moving the seam up to the shape
+draw does not by itself remove much of the GS thread's work. An estimate from the GD profile, not measured: strip
+records and their copies are about 5 to 6 ms of the thread's 47.5 ms a frame. The larger parts are the emulated
+texture memory (9 to 10 ms) and the 800 batches (21 ms in `draw_batch`). The shape draw is still the right seam,
+because a shape drawn natively knows its texture set and its state without GS registers, and both of those larger
+parts can then be removed for 3D shapes. The census decides how.
+
+**The hook.** `gt4_pgl_shape_hook` (`switch/source/pgl_shape_nx.cpp`) at the entry of guest `0x0049D308`, put
+into `unit_00E7.cpp` by `tools/switch_pgl_native_patch.py`. It reads the command block (pieces: address of VIF
+data, quadwords, event) and the state at scratchpad `0x70002000`, and always lets the game's code run. Per piece it
+keeps address, size and a hash of the VIF data, and walks the VIF codes of a piece that is new or has changed.
+Log `[shape]`, every 600 guest frames; switch file `shapecensus.off`.
+
+**Questions the run answers.**
+- Shape draws and pieces a frame, and VIF data a frame (with each piece counted once).
+- How many pieces have the same bytes as at their last use. If nearly all, a piece can be turned into a GPU
+  vertex buffer once and drawn from it.
+- How much model data is live (the table's size).
+- Which unpack formats and other VIF commands the pieces use, and which VU1 program state the draws select.
+
+**Result of run GH (race bench).** 21.26 fps, scene_diff 0.7% (the hook was on; not a speed result). Confirmed,
+`[shape]` lines of the window:
+
+| A frame, late in the window | Value |
+|---|---|
+| shape draws | 276 |
+| pieces | 1,860 (342 of them drawn a second time in the same frame) |
+| VIF data referenced | 1.13 MiB (0.94 MiB with each piece counted once) |
+| pieces with the same bytes as at their last use | all: changed 0.00, new 1.6 |
+| pieces with an event number (the state's callback runs) | 1,827 |
+
+Live model data over the whole run: 3,802 pieces, 2.5 MiB. The walker followed the VIF codes of every piece
+(`unparsed=0`). Unpack commands seen, with the number of items: `0x69` V3-16 131,824; `0x65` V2-16 113,200; `0x6e`
+V4-8 109,798; `0x6a` V3-8 49,505; `0x68` V3-32 37,776; `0x72` S-8 with mask 26,936; `0x64` V2-32 14,672. Other
+commands: STMOD, STMASK (one a piece), STROW, NOP. The state's value at +0x14 is the VU1 entry in units of eight
+bytes: `0x371` = `0x1b88`, `0x38f` = `0x1c78` (the two strip programs of slices G1 and G3, 339,175 of 403,424
+draws), and `0x367`, `0x385`, `0x37b`, `0x399` = `0x1b38`, `0x1c28`, `0x1bd8`, `0x1cc8`.
+
+Reading. A piece's data never changes, so it can be decoded once into a GPU vertex buffer and drawn from there.
+An event on nearly every piece is the likely reason for the 800 batches a frame (a state change, probably the
+texture, per piece); not yet read from the code.
+
+The GS thread in the same window (`regions.py`, 60,810 samples): `FrontEnd::NativeStrip` 7.1%, memcpy 8.7%,
+`draw_batch` 9.7% plus 5.6% in its helpers, system calls about 17%. About 36,000 vertices a frame pass as records
+of 48 bytes a vertex, copied from the ring into the batch and from the batch into GPU memory.
+
+## Slice G5: design (Proposal, 2026-12-01)
+
+The time budget comes first, since builds GC to GG each attacked 1 to 2 ms. GS thread: 47.5 ms a frame.
+
+| Step | Change | Removes from the GS thread | Estimate |
+|---|---|---|---|
+| G5a | A piece's vertices are kept in GPU memory, keyed by the address and size of its VIF data. A record names the piece and carries only matrices and state; vertex data travels once | reading 1.7 MiB of records a frame and both of its copies | 4 to 5 ms |
+| G5b | A piece batch is drawn by a short path: the state of the batch is looked up by its register set, not rebuilt | most of `draw_batch` for strip batches (21 ms a frame for 800 batches today) | up to 12 ms, to be measured before it is built |
+| G5c | The textures of a piece come from the model's texture set in guest memory (as slice N2 does for the menus); the game's uploads for them are not sent | the emulated texture memory: uploads, hooks, palette work | 9 to 10 ms |
+
+All three together would leave about 20 ms, which is below the EE thread's 22.6 ms a frame: the EE thread would
+then be the limit, at about 44 fps. None of the three reaches that alone. The estimates are from the profile
+shares above and are not measurements.
+
+G5a is the base of the other two: only a batch that knows its piece can find its state and textures without the
+GS registers and GS memory.
+
+## Slice G5a: kept pieces (build NX-2026-12-01-GI)
+
+**What changes.** `gt4_strip3d_put` (VU thread, `switch/source/strip3d_nx.cpp`) hashes a record's vertex data
+(counts, positions, texture coordinates, colours; 128 bits) and looks it up in a table. Data seen for the second
+time is kept: copied once into three arrays in GPU memory that the renderer made (`piece_mem`, 512,000 vertices,
+24 MiB), with the box of its positions and the range of its texture coordinates. From then on a record with the
+same data carries `piece` (the first vertex in the arrays) and no vertices. On the GS thread `fetch` copies only
+the head, `FrontEnd::NativeStrip` takes the bounds from the piece's box (`piece_bounds`), and `draw_batch` binds
+the kept arrays for such a record. Data seen once and never again (vertex colours that change every frame) is
+never kept and travels as before.
+
+The key is the vertex data itself, not the address of the model's VIF data, so the DMA and VIF code are untouched.
+The price is the hash on the VU thread, which has idle time; the GS thread is the limit.
+
+**Budget.** Run GH: `NativeStrip` 7.1% and memcpy 8.7% of the GS thread. Estimate 4 to 5 ms of 47.5 ms a frame if
+most records name a kept piece.
+
+**Limits.**
+- When the arrays are full, nothing more is kept (`no room`); there is no way yet to give kept pieces up.
+- The front end's CPU path and the depth trace read vertices: the first fetches them on demand
+  (`gt4_gs_strip_data_hook`), the trace skips records of kept pieces.
+- No PC test covers the lookup or the renderer's binding. The picture and `pieces.off` are the test.
+
+Log `[pieces]`, every 600 guest frames; switch file `pieces.off`.
+
+**Result of run GI (race bench, stock clock).** 22.35 fps (GH 21.26, GG 20.89), scene_diff 1.4%. The first gain
+above the noise since build GC. Late in the window 54% of the records named a kept piece, 34% found no room and
+12% carried data seen once. The arrays were full at frame 1800 with 11,970 pieces: the menus and the car select
+keep pieces too. GS thread (`regions.py`, 57,244 samples): `NativeStrip` 7.1 -> 5.5%, memcpy 8.7 -> 5.7%.
+
+**Found in the same profile (Confirmed).** System calls are 18% of the GS thread, and the log counts 86,043 early
+list submissions, about 40 a race frame; run DX had 6 a frame. Since build FV a batch of records adds one
+operation per record and a quarter per strip to `list_ops`, and the early submission fires every `kEagerOps` = 96
+operations: the 3D path made the lists seven times as short. Each submission is a call into the GPU service.
+`draw_batch` and its helpers are 16% of the thread (about 7 ms), not the 21 ms its timer shows: the timer
+includes those calls. The estimate for step G5b above is therefore too high; about 5 ms is the most it can give.
+
+## Slice G5a continued (build NX-2026-12-01-GJ)
+
+Two changes in one build; `pieces.off` separates them if the result is unclear.
+
+- **Two halves.** The arrays hold 1,048,576 vertices (48 MiB) and are used as two halves. When the half in use
+  is full the table is emptied and keeping goes on in the other half; a piece is kept again at its second
+  sighting. Records already sent name the old half, which is written again only when the new half is full too.
+- **Early submissions.** The records' operations are added to `eager_mark` as well as to `list_ops`: they count
+  for the command memory's limit and not for the early submissions, which return to about one per 32 batches.
+
+Budget: the missing 34% of hits about 1.5 ms; 30 fewer submissions a frame about 4 ms (estimates).
+To watch: `wait` in `[hw-dk] time`. Run DY showed that fewer, larger lists can make the GPU waits longer.
+
+**Result of run GJ (race bench, stock clock).** 23.45 fps (GI 22.35, GH 21.26), scene_diff 1.3%. Late in the
+window 87% of the records named a kept piece (GI 54%); the half in use changed 3 times in the run (a half fills
+in about 600 race frames as the car moves along the track) and each change cost one record. Early submissions
+fell from about 40 to about 27 a race frame, not to 6 to 8: 800 batches at three operations each give 25 by
+themselves, so that expectation was wrong. GPU waits rose from 2.4 to 3.2 ms a frame. GS thread (`regions.py`,
+53,959 samples): `NativeStrip` 4.6%, memcpy 4.1%, `draw_batch` and helpers 16.8%, system calls about 17%
+(the bucket of the fence waits alone 10%).
+
+Slice G5a over runs GH to GJ: 21.26 -> 23.45 fps, 47.0 -> 42.7 ms a frame.

@@ -86,7 +86,18 @@ struct Batch {
     // NX-2026-12-01-FT: strips the renderer transforms itself (hw_strip3d.hpp). A batch holds either these or
     // primitives. With strips, `vertices` holds four corners that only carry the bounds of the strips' texture
     // coordinates and of the drawn area, for the code that sizes texture reads.
-    std::vector<gt4::strip3d::Record> strips;
+    std::vector<gt4::strip3d::Head> strips;
+    std::vector<uint8_t> stripData;  // NX-2026-12-01-GC: the records' vertex data, one after another (Head::data_at)
+    // NX-2026-12-01-GD: a batch may hold strip records and primitives together. `segments` is then the draw
+    // order: runs of primitives (first, count in `prims`) and runs of records (first, count in `strips`). It is
+    // empty for a batch without records. `stripCorner` is the index in `vertices` of the four corner vertices
+    // that carry the records' bounds (no primitive refers to them), or -1.
+    struct Segment {
+        uint32_t first = 0, count = 0;
+        bool strips = false;
+    };
+    std::vector<Segment> segments;
+    int32_t stripCorner = -1;
 
     bool Empty() const { return prims.empty() && strips.empty(); }
     void Clear();

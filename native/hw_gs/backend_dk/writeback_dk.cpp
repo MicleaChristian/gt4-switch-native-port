@@ -1296,8 +1296,11 @@ GpuVert make_vert(const hwgs::Vertex &v, const hwgs::Vertex &colour_src, const V
 }
 
 // Triangles, sprites and points become triangles; lines stay lines (the batch holds one kind).
-void expand_prims(const hwgs::Batch &batch, const VertexSetup &vs, std::vector<GpuVert> &verts) {
-  for (const auto &prim : batch.prims) {
+// NX-2026-12-01-GD: of the primitives [first, first + count).
+void expand_prims(const hwgs::Batch &batch, const VertexSetup &vs, std::vector<GpuVert> &verts, std::size_t first_prim,
+                  std::size_t prim_count) {
+  for (std::size_t prim_index = first_prim; prim_index < first_prim + prim_count && prim_index < batch.prims.size(); ++prim_index) {
+    const auto &prim = batch.prims[prim_index];
     if (prim.first + prim.count > batch.vertices.size()) continue;
     const auto *pv = batch.vertices.data() + prim.first;
     switch (prim.type) {
@@ -1516,6 +1519,7 @@ extern "C" {
 unsigned long long gt4_strip3d_backend[4] = {0, 0, 0, 0};  // batches, records, strips, vertices drawn
 int gt4_strip3d_flip = 0;    // 1 with `strip3d.flip`: the other winding is the front
 int gt4_strip3d_nocull = 0;  // 1 with `strip3d.nocull`: both sides drawn
+unsigned long long gt4_strip3d_mixed = 0;  // NX-2026-12-01-GD: batches drawn that held records and primitives
 // NX-2026-12-01-FW: 1 = a Z buffer drawn as 24-bit and as 32-bit is one depth buffer (see draw_batch); 0 with
 // `zmerge.off`. Counters: batches with a 24-bit Z buffer, with a 32-bit one, and changes of format on one buffer.
 int gt4_z_merge = 1;
@@ -2854,7 +2858,7 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.colour_active = 0;
   std::fprintf(stderr, "[hw-dk] init: colour×%d and depth surfaces created\n", kColourSlots);
   // NX-2026-11-27-AR: says which build wrote a log (run AQ's log could not be told from AP's).
-  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-GA)\n");
+  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-GD)\n");
   for (auto &d : s.depth_slots) d.is_depth = true;
 
   const uint32_t tex_bytes = tex_class_mem(kTexClassCount) + 0x1000u; // last page: the white texel
@@ -4054,9 +4058,9 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     std::uint32_t z_lo = 0xFFFFFFFFu, z_hi = 0u, count = 0u;
     unsigned r = 0, g = 0, b = 0, a = 0;
     if (!batch.strips.empty()) {
-      for (const gt4::strip3d::Record &record : batch.strips) {
+      for (const gt4::strip3d::Head &record : batch.strips) {
         gt4::strip3d::ScreenVertex screen[gt4::strip3d::kMaxVertices];
-        gt4::strip3d::transform(record, screen);
+        gt4::strip3d::transform(record, batch.stripData.data() + record.data_at, screen);
         for (std::uint32_t k = 0; k < record.vertices; ++k) {
           z_lo = std::min(z_lo, screen[k].z);
           z_hi = std::max(z_hi, screen[k].z);
@@ -4075,7 +4079,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     std::fprintf(stderr,
                  "[zt] %s prim=%llx nv=%u frame %05x/%u/%02x msk=%08x zbuf=%llx test=%llx alpha=%llx tex %05x/%02x %ux%u tfx=%u "
                  "box %d,%d-%d,%d z %08x-%08x rgba %02x%02x%02x%02x\n",
-                 batch.strips.empty() ? "P" : "S", static_cast<unsigned long long>(prim & 0x7FFu), count,
+                 batch.strips.empty() ? "P" : batch.prims.empty() ? "S" : "M", static_cast<unsigned long long>(prim & 0x7FFu), count,
                  static_cast<unsigned>(hwgs::frame::Fbp(ctx.frame)) * 32u, static_cast<unsigned>(hwgs::frame::Fbw(ctx.frame)),
                  static_cast<unsigned>(hwgs::frame::Psm(ctx.frame)), static_cast<unsigned>(hwgs::frame::Fbmsk(ctx.frame)),
                  static_cast<unsigned long long>(ctx.zbuf), static_cast<unsigned long long>(ctx.test),
@@ -5473,14 +5477,24 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   // memory the primitives use. `vert_units` is that space in GpuVert units.
   const bool strip_batch = !batch.strips.empty();
   uint32_t strip_total = 0;
-  for (const gt4::strip3d::Record &record : batch.strips) strip_total += record.vertices;
-  if (!strip_batch) {
-    verts.reserve(batch.vertices.size() * 3);
-    expand_prims(batch, vs, verts);
+  for (const gt4::strip3d::Head &record : batch.strips) strip_total += record.vertices;
+  // NX-2026-12-01-GD: a batch may hold records and primitives; batch.segments is then the draw order, and
+  // seg_verts the vertices each run of primitives became (first, count in `verts`; 0, 0 for a run of records).
+  static std::vector<std::pair<uint32_t, uint32_t>> seg_verts;
+  seg_verts.clear();
+  verts.reserve(batch.vertices.size() * 3);
+  if (batch.segments.empty()) {
+    expand_prims(batch, vs, verts, 0u, batch.prims.size());
+  } else {
+    for (const hwgs::Batch::Segment &segment : batch.segments) {
+      const uint32_t before = static_cast<uint32_t>(verts.size());
+      if (!segment.strips) expand_prims(batch, vs, verts, segment.first, segment.count);
+      seg_verts.emplace_back(before, static_cast<uint32_t>(verts.size()) - before);
+    }
   }
   const std::size_t vert_units =
-      strip_batch ? (static_cast<std::size_t>(strip_total) * 48u + 32u) / sizeof(GpuVert) + 2u : verts.size();
-  if (strip_batch ? strip_total == 0u : verts.empty()) return true;
+      verts.size() + (strip_batch ? (static_cast<std::size_t>(strip_total) * 48u + 32u) / sizeof(GpuVert) + 2u : 0u);
+  if (strip_total == 0u && verts.empty()) return true;
   if (vert_units > s.vert_capacity) {
     ++stats_.rejects[static_cast<int>(Reject::Other)];
     return true; // drop oversized batch rather than soft-draw
@@ -5494,26 +5508,31 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     s.submit(stats_);
     ++gt4_gpu_eager_submits;
   }
-  const bool lines = !strip_batch && (batch.prims.front().type == hwgs::PrimType::Line ||
-                                      batch.prims.front().type == hwgs::PrimType::LineStrip);
+  const bool lines = !batch.prims.empty() && (batch.prims.front().type == hwgs::PrimType::Line ||
+                                              batch.prims.front().type == hwgs::PrimType::LineStrip);
 
   const uint32_t base = s.vert_offset;
-  const uint32_t strip_bytes0 = (base * static_cast<uint32_t>(sizeof(GpuVert)) + 15u) & ~15u;  // positions start here
+  // Positions start here, after the primitives' vertices.
+  const uint32_t strip_bytes0 =
+      ((base + static_cast<uint32_t>(verts.size())) * static_cast<uint32_t>(sizeof(GpuVert)) + 15u) & ~15u;
+  static std::vector<uint32_t> strip_first;  // first vertex of each record in the three arrays
+  strip_first.clear();
   if (strip_batch) {
     std::uint8_t *positions = s.data_cpu + strip_bytes0;
     std::uint8_t *coordinates = positions + strip_total * 16u;
     std::uint8_t *colours = coordinates + strip_total * 16u;
     uint32_t at = 0;
-    for (const gt4::strip3d::Record &record : batch.strips) {
+    for (const gt4::strip3d::Head &record : batch.strips) {
       const uint32_t n = record.vertices;
-      std::memcpy(positions + at * 16u, record.data, n * 16u);
-      std::memcpy(coordinates + at * 16u, record.data + n * 16u, n * 16u);
-      std::memcpy(colours + at * 16u, record.data + n * 32u, n * 16u);
+      strip_first.push_back(at);
+      const std::uint8_t *data = batch.stripData.data() + record.data_at;
+      std::memcpy(positions + at * 16u, data, n * 16u);
+      std::memcpy(coordinates + at * 16u, data + n * 16u, n * 16u);
+      std::memcpy(colours + at * 16u, data + n * 32u, n * 16u);
       at += n;
     }
-  } else {
-    std::memcpy(s.data_cpu + base * sizeof(GpuVert), verts.data(), verts.size() * sizeof(GpuVert));
   }
+  if (!verts.empty()) std::memcpy(s.data_cpu + base * sizeof(GpuVert), verts.data(), verts.size() * sizeof(GpuVert));
   s.vert_offset = base + static_cast<uint32_t>(vert_units);
 
   s.begin_recording();
@@ -5523,7 +5542,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     // constants per record, a draw per strip, in up to three passes). Counted so that the command memory's limit
     // (kMaxListOps) still holds.
     uint32_t strips_in_batch = 0;
-    for (const gt4::strip3d::Record &record : batch.strips) strips_in_batch += record.strips;
+    for (const gt4::strip3d::Head &record : batch.strips) strips_in_batch += record.strips;
     s.list_ops += static_cast<uint32_t>(batch.strips.size()) + strips_in_batch / 4u;
   }
   s.max_list_ops = std::max(s.max_list_ops, s.list_ops);
@@ -5538,12 +5557,8 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   dkCmdBufSetScissors(s.cmdbuf, 0, &sc, 1);
   if (lines) dkCmdBufSetLineWidth(s.cmdbuf, 1.f);
 
-  const DkShader *shaders[] = {strip_batch ? &s.strip_vshader : &s.vshader, &s.fshader};
-  dkCmdBufBindShaders(s.cmdbuf, DkStageFlag_GraphicsMask, shaders, 2);
-  DkRasterizerState rs;
-  dkRasterizerStateDefaults(&rs);
-  rs.cullMode = DkFace_None;
-  dkCmdBufBindRasterizerState(s.cmdbuf, &rs);
+  // (NX-2026-12-01-GD: the vertex shader, the rasteriser state and the vertex buffers are bound by bind_prims
+  // and bind_strips below, when a run of that kind is drawn.)
 
   GpuBlend gb;
   if (abe) map_blend(ctx.alpha, gb);
@@ -5568,7 +5583,14 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   }
   dkCmdBufBindTexture(s.cmdbuf, DkStage_Fragment, 0, dkMakeTextureHandle(image_index, sampler_index));
 
-  if (strip_batch) {
+  int bound_kind = 0;    // 1: primitives, 2: strip records
+  int bound_front = -1;  // the winding bound for strip records, see draw_strips
+  const auto bind_strips = [&]() {
+    if (bound_kind == 2) return;
+    bound_kind = 2;
+    bound_front = -1;
+    const DkShader *strip_shaders[] = {&s.strip_vshader, &s.fshader};
+    dkCmdBufBindShaders(s.cmdbuf, DkStageFlag_GraphicsMask, strip_shaders, 2);
     // NX-2026-12-01-FT: three vertex buffers of 16 bytes a vertex.
     DkVtxAttribState strip_attrs[3] = {
         {0, 0, 0, DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
@@ -5581,7 +5603,16 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     for (uint32_t i = 0; i < 3u; ++i)
       dkCmdBufBindVtxBuffer(s.cmdbuf, i, dkMemBlockGetGpuAddr(s.data_mem) + strip_bytes0 + i * strip_total * 16u, strip_total * 16u);
     dkCmdBufBindUniformBuffer(s.cmdbuf, DkStage_Vertex, 0, dkMemBlockGetGpuAddr(s.strip_ubo_mem), kStripParamsBytes);
-  } else {
+  };
+  const auto bind_prims = [&]() {
+    if (bound_kind == 1) return;
+    bound_kind = 1;
+    const DkShader *shaders[] = {&s.vshader, &s.fshader};
+    dkCmdBufBindShaders(s.cmdbuf, DkStageFlag_GraphicsMask, shaders, 2);
+    DkRasterizerState rs;
+    dkRasterizerStateDefaults(&rs);
+    rs.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(s.cmdbuf, &rs);
   DkVtxAttribState attrs[4] = {
       {0, 0, offsetof(GpuVert, x), DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0},
       {0, 0, offsetof(GpuVert, r), DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
@@ -5593,18 +5624,19 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   dkCmdBufBindVtxBufferState(s.cmdbuf, &bufstate, 1);
   dkCmdBufBindVtxBuffer(s.cmdbuf, 0, dkMemBlockGetGpuAddr(s.data_mem) + base * sizeof(GpuVert),
                         static_cast<uint32_t>(verts.size() * sizeof(GpuVert)));
-  }
+  };
   // NX-2026-12-01-FT: the draws of a batch of strip records. Per record: its constants, and the winding that
   // faces the viewer. The program draws a triangle whose area in `s` is positive (first triangle of a strip;
   // the order alternates after it, as the GPU's strips do). Window x = s.x * scale.x and NDC y = y_sign *
   // s.y * scale.y, and NDC is y up with counter-clockwise as DkFrontFace_CCW: positive area in `s` is
   // counter-clockwise on screen when scale.x * scale.y * y_sign is positive.
-  const auto draw_strips = [&]() {
+  const auto draw_strips = [&](uint32_t first_record, uint32_t record_count) {
     const int32_t offset_x = static_cast<int32_t>(BitRange(ctx.xyoffset, 0, 15));
     const int32_t offset_y = static_cast<int32_t>(BitRange(ctx.xyoffset, 32, 47));
-    int bound_front = -1;
-    uint32_t first = 0;
-    for (const gt4::strip3d::Record &record : batch.strips) {
+    for (uint32_t record_index = first_record;
+         record_index < first_record + record_count && record_index < batch.strips.size(); ++record_index) {
+      const gt4::strip3d::Head &record = batch.strips[record_index];
+      const uint32_t first = strip_first[record_index];
       StripParams sp{};
       std::memcpy(sp.matrix, record.matrix, sizeof(sp.matrix));
       std::memcpy(sp.limit, record.limit, sizeof(sp.limit));
@@ -5619,6 +5651,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
       sp.depth[2] = vs.st_scale_s;
       sp.depth[3] = vs.st_scale_t;
       sp.misc[0] = record.xyzf ? 1.f : 0.f;
+      sp.misc[1] = record.clip ? 1.f : 0.f;  // NX-2026-12-01-GB: the GPU clips
       dkCmdBufPushConstants(s.cmdbuf, dkMemBlockGetGpuAddr(s.strip_ubo_mem), kStripParamsBytes, 0, sizeof(StripParams), &sp);
       const bool positive = (record.scale[0] * record.scale[1] * vs.y_sign > 0.f) != (gt4_strip3d_flip != 0);
       const int front = gt4_strip3d_nocull ? 2 : positive ? 1 : 0;
@@ -5636,7 +5669,6 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
           dkCmdBufDraw(s.cmdbuf, DkPrimitive_TriangleStrip, record.count[i], 1, at, 0);
         at += record.count[i];
       }
-      first += record.vertices;
     }
   };
 
@@ -5675,11 +5707,22 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     dkCmdBufBindColorWriteState(s.cmdbuf, &cws);
     params.test[2] = invert ? 1.f : 0.f;
     dkCmdBufPushConstants(s.cmdbuf, dkMemBlockGetGpuAddr(s.ubo_mem), kParamsBytes, 0, sizeof(Params), &params);
-    if (strip_batch) {
-      draw_strips();
+    if (batch.segments.empty()) {
+      bind_prims();
+      dkCmdBufDraw(s.cmdbuf, lines ? DkPrimitive_Lines : DkPrimitive_Triangles, static_cast<uint32_t>(verts.size()), 1, 0, 0);
       return;
     }
-    dkCmdBufDraw(s.cmdbuf, lines ? DkPrimitive_Lines : DkPrimitive_Triangles, static_cast<uint32_t>(verts.size()), 1, 0, 0);
+    // NX-2026-12-01-GD: the runs in draw order.
+    for (std::size_t i = 0; i < batch.segments.size(); ++i) {
+      const hwgs::Batch::Segment &segment = batch.segments[i];
+      if (segment.strips) {
+        bind_strips();
+        draw_strips(segment.first, segment.count);
+      } else if (seg_verts[i].second != 0u) {
+        bind_prims();
+        dkCmdBufDraw(s.cmdbuf, DkPrimitive_Triangles, seg_verts[i].second, 1, seg_verts[i].first, 0);
+      }
+    }
   };
   // NX-2026-11-27-AF: first of two draws for an Ad blend. Colour only: alpha must stay as it is
   // (it is the coefficient of the second draw) and depth must not move (a GREATER test would
@@ -5718,11 +5761,12 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   if (uses_depth) ++stats_.depth_batches;
   stats_.batches++;
   stats_.draws++;
-  stats_.vertices += strip_batch ? strip_total : verts.size();
+  stats_.vertices += strip_total + verts.size();
+  if (strip_batch && !verts.empty()) ++gt4_strip3d_mixed;
   if (strip_batch) {
     ++gt4_strip3d_backend[0];
     gt4_strip3d_backend[1] += batch.strips.size();
-    for (const gt4::strip3d::Record &record : batch.strips) gt4_strip3d_backend[2] += record.strips;
+    for (const gt4::strip3d::Head &record : batch.strips) gt4_strip3d_backend[2] += record.strips;
     gt4_strip3d_backend[3] += strip_total;
   }
   return true;

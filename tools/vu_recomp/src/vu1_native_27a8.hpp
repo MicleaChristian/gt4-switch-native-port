@@ -43,6 +43,7 @@ struct Stats27a8 {
     // NX-2026-11-29-EJ: calls taken with the clipper (also counted in `native`); `clipper` now
     // counts the calls that needed the clipper and still went to the translated program.
     unsigned long long with_clipper = 0;
+    unsigned long long skipped = 0;  // NX-2026-12-01-GB: calls handed to a taker that clips (no vertex work here)
 };
 inline Stats27a8 g_stats_27a8;
 
@@ -353,6 +354,7 @@ inline bool run_27a8(ps2::Vu0Regs &r, std::uint8_t *mem) {
               n31 = vload(r.vf[31]);
     const v4u raw24 = vload(r.vf[24]);
     const std::uint32_t kHoldBits = 0x45400000u;  // 3072, the program's I register
+    const v4u entry_vf2 = vload(r.vf[2]);         // NX-2026-12-01-GB: vertex 0, for the check at the end
     // VF27 = VF26 with w + 3072 (instructions 0x27A8 and 0x2808).
     const v4u n27 = vsel(n26, vaddn(n26, vfix(vsplat(kHoldBits))), v4u{0u, 0u, 0u, 0xFFFFFFFFu});
     if (!normal_or_zero(n27[3])) return ++st.consts, false;
@@ -370,6 +372,28 @@ inline bool run_27a8(ps2::Vu0Regs &r, std::uint8_t *mem) {
     c.hold = 3072.0f;
     c.st_z = zero_one[3];
     c.one = r.vf[0].w[3];
+
+    // NX-2026-12-01-GB, native 3D path, slice G3: a taker that clips the strip itself (the GPU) gets the call's
+    // input, and nothing of the program runs: no vertex loop, no CLIP, no clipper. Of the registers the program
+    // leaves behind only VI2 is set. Measured with tools/emu-debug/vu1replay (VU1LIVEIN=1) on two captures, 100
+    // programs: across a program start (MSCAL) the game's VU1 programs read VF23 to VF26, VF28 to VF31 and VI2
+    // from whatever ran before, and nothing else; this program changes none of the VF registers named.
+    if (g_strip_take && g_strip_kick) {
+        std::uint32_t take_first[4], take_registers[7][4];
+        std::memcpy(take_first, r.vf[2].w, 16);
+        const int sources[7] = {24, 25, 26, 28, 29, 30, 31};
+        for (int i = 0; i < 7; ++i) std::memcpy(take_registers[i], r.vf[sources[i]].w, 16);
+        const std::uint32_t token = g_strip_take(mem, base, take_first, total, strips, take_registers, mem + (base + 191u) * 16u, 1u);
+        if (token != 0u) {
+            r.vi[2] = static_cast<std::uint16_t>(base + total + 2u);
+            if (r.vi[14] != 0) ps2::vu::kick(1, r.vi[14]);
+            g_strip_kick(token & 0x7FFFFFFFu, mem + (base + 191u) * 16u, nullptr);
+            ++st.native;
+            ++st.skipped;
+            st.vertices += total;
+            return true;
+        }
+    }
 
     v4f s[kMaxVertices];
     Tail27 tail;
@@ -479,6 +503,16 @@ inline bool run_27a8(ps2::Vu0Regs &r, std::uint8_t *mem) {
         std::memcpy(mem + kChainQword * 16u, words, 8);
     }
     (void)tail.flags_last;
+    // NX-2026-12-01-GB: the PC check of the taker's arithmetic (g_strip_sink is set by the replay tool only),
+    // on calls without the clipper: there the output is the program's own vertices, one for one.
+    if (g_strip_sink && !with_clipper) {
+        std::uint32_t check_registers[7][4];
+        const v4u raws[7] = {raw24, n25, n26, n28, n29, n30, n31};
+        for (int i = 0; i < 7; ++i) std::memcpy(check_registers[i], &raws[i], 16);
+        std::uint32_t check_first[4];
+        std::memcpy(check_first, &entry_vf2, 16);
+        g_strip_sink(mem, base, check_first, total, strips, check_registers, mem + out * 16u, mem + (out + 1u) * 16u);
+    }
     if (r.vi[14] != 0) ps2::vu::kick(1, r.vi[14]);
     ps2::vu::kick(1, out);
     ++st.native;

@@ -23,7 +23,7 @@ vertex transform on the GPU. Labels: Confirmed, Reading (read from code, not yet
 |---|---|---|
 | G1 | Strips of the no-clipping loop (`0x2058`, `0x1b88`, `0x1b60`) transformed by the GPU; the VU thread still runs the program, only its packet is replaced | works on the console (run FV) |
 | G2 | The VU thread stops running the vertex loop for those strips (only the registers the program leaves behind are computed) | works on the console (run GA) |
-| G3 | The clipping loop (`0x27a8`, `0x1c78`, `0x1c50`) the same way: the GPU clips, so the guard-band test, the clipper and its re-entries are not needed | |
+| G3 | The clipping loop (`0x27a8`, `0x1c78`, `0x1c50`) the same way: the GPU clips, so the guard-band test, the clipper and its re-entries are not needed | works on the console (run GB) |
 | G4 | The lighting loops (`0x10a8`, `0x0418`, `0x0b48`, `0x1508`) in the vertex shader | |
 | G5 | The seam moves up to `0x0049D328`: the model's VIF data is read once into GPU vertex buffers, and a shape is drawn from them with the matrices of the PGL state. No VIF unpack, no VU1, no GIF packet for 3D shapes | needs a race call census |
 
@@ -184,3 +184,113 @@ window 0 0 0 0 0 0 1 0 0 1: a reference was found changed twice and no texture w
 `loop_skipped=834721` of 890,369 calls, `lost=0`. Entry 0x2058 on the VU thread: 4.5 us a call (run FV, with the
 loop: 8.6). What is left of a call is the copy of its input into the record (up to 3 KiB) and the three tail
 vertices. The frame rate was not measured against a build without G2.
+
+## Slice G3 (build NX-2026-12-01-GB)
+
+**What changes.** `run_27a8` (`vu1_native_27a8.hpp`) offers the call's input to the same taker as slice G2, with
+kind 1. When it is taken, nothing of the program runs on the VU thread: no vertex loop, no CLIP per vertex, no
+clipper, no packets. The record carries `clip = 1`. The vertex shader then writes the position in homogeneous form
+with w = p.w and the GPU clips (`gs_strip_vsh.glsl`):
+- a vertex in front of the viewer gets the window position and depth of slice G1 (same rounding), times w;
+- a vertex behind gets the same mapping without the rounding, written linear in p so that nothing is divided by a
+  w that is zero or negative;
+- the texture coordinate goes out undivided (the GPU's perspective division gives the GS's s / q); colour and fog
+  are interpolated without perspective, as the GS does (`noperspective` in `gs_draw_fsh.glsl`; for every other
+  draw w is 1 and nothing changes).
+A strip is taken only when the renderer will draw it as it is: the tag has PRE, a smooth-shaded triangle strip
+with STQ coordinates, XYZF2 vertices, and the GPU path and slice G2 are on. Anything else runs the program as
+before (`clip_declined`).
+
+**Registers (Confirmed on the PC).** The program is not run, so the registers it leaves behind are not computed,
+except VI2. Why that is enough: `vu1replay` with `VU1LIVEIN=1` runs every captured call once per register with that
+register changed at entry and compares kicks and VU memory. Two captures (race, New York), 100 programs: across a
+program start (the entries 0x1b08 to 0x1ea8 the game calls) only VF23 to VF26, VF28 to VF31 and VI2 are read from
+whatever ran before. The other registers are read only by the pieces a program jumps into within one call. With
+`VU1STRIPSKIP=1 VU1VISIBLE=1` those nine registers are identical in all 4,463 records while 1,287 calls of the
+clipping program are handed over. Limits: the captures cover the programs of those two scenes; VU memory left by
+one call and read by a later one is not covered (slice G2 has run that way on the console).
+
+**Arithmetic (Confirmed on the PC)** for calls without the clipper, where the program's output is its vertices one
+for one: 1,606 calls, 61,766 vertices; x and y equal in 61,572, 1/16 pixel apart in 189, more in 5 (worst 2
+pixels, at coordinates far outside the view); z at most one float step apart.
+
+**What is not the same as the program.**
+- The program clips against its view volume with a guard band; the GPU clips against the 1024 x 1024 surface and
+  the depth range, and the scissor cuts the rest. In x and y the picture is the same. In depth the program's near
+  plane is not applied: geometry between it and the viewer is drawn with its Z limited to the largest value.
+  To watch: the road and walls right at the camera.
+- A triangle with a vertex behind the viewer gives no bound, so its batch takes the whole scissor rectangle as its
+  drawn area (counted in `dropped`, a name that no longer fits).
+- No check on the console: the program is never run for these strips.
+
+**Switch file.** `strip3d.noclip`: strips with clipping stay on the VU thread (slice G2). Log: `[strip3d] ...
+clip_taken= clip_declined=`, `[vu1-native] 27a8: ... handed_over=`.
+
+**Expected.** This is the larger step: in a race the clipping program, its clipper and the re-entries were about
+40% of VU1 time (run EC).
+
+Run GB (Confirmed): picture right (owner), also at the edges and near the camera. `clip_taken=2948909
+clip_declined=0`; all 2,671,772 calls of the clipping program handed over, `lost=0`; the program costs 2.6 us a
+call on the VU thread (run GA: 12.7). Race windows (more than 800 VU1 calls a frame), milliseconds a frame, GA
+against GB: VU1 21.9 -> 12.6, GIF 22.0 -> 23.8, GPU draw 12.4 -> 14.5, batches 543 -> 646, GIF data 4,279 -> 2,640
+KiB. Frame rate 26.6 -> 24.8 (clock and track section not controlled, so not a measured loss). Reading: the VU
+thread got about 9 ms back, the GS thread got about 4 ms heavier and is the limit, so nothing shows in the frame
+rate yet. What the GS thread now does per record: two copies of the record (3.3 KiB each), the bounds of every
+vertex, one set of constants, one draw call per strip (3,670 strips a frame), and a batch holds only 1.7 records
+on average. 980,991 records had a vertex behind the viewer and gave their batch the whole scissor rectangle.
+
+Next on this path (Proposal), before G4: make a record cheap on the GS thread. Copy only the bytes a record uses;
+a bounding box of the object in place of every vertex; one draw call per record (strips joined); find out why
+batches stay so short (which flush reason) and whether records of different textures can share a batch.
+
+## Build GC: a record made cheaper on the GS thread (2026-12-01)
+
+GS thread profile of run GB in a race window: `memcpy` 10.8%, `draw_batch` 9.1%, `FrontEnd::NativeStrip` 8.5%
+(run GA: `memcpy` 4.1%, no `NativeStrip`). Two changes, both on the native path:
+- `gt4::strip3d::Head` and `Record`: a batch keeps the head of a record and only the bytes of the vertices it has
+  (`Batch::stripData`); the fetch from the ring copies the same. Before, the whole record (3.3 KiB) was copied
+  twice whatever it held; a record has 38 vertices on average (1.8 KiB).
+- `box_bounds`: the drawn area from the box of the record's positions in object space (comparisons only) and its
+  eight corners through the matrix, with the range of the texture coordinates from the same pass. Before, every
+  vertex was transformed. PC check on 1,606 captured calls: the box range is never narrower than the vertices'
+  range; it is wider by 154 to 285 pixels (width plus height) on average, and 18% of the records get no range
+  because a corner lies behind the viewer (their batch takes the scissor rectangle).
+
+Open after GC (Proposal): batches. A batch holds records or primitives, never both, so a run of draws that
+alternates between a native strip and another program's primitives in the same GS state is cut at every change
+(543 -> 646 batches a frame from GA to GB, at about 23 us of renderer work a batch). A batch that keeps both in
+draw order, as segments, would undo that.
+
+Run GC (Confirmed): picture right, `lost=0`. No gain to speak of: in a race window of the GS thread `memcpy`
+10.8% -> 9.3% and `NativeStrip` 8.5% -> 7.4% (hot lines: the box pass, which is the first read of the record, and
+the append to the batch), `draw_batch` 9.1% -> 10.1%. Reading: what costs is reading a record that the VU thread
+wrote on another core (about 1 MiB a frame, the same bytes the GIF packets carried before), not how often the GS
+thread copies it afterwards. The race section was heavier than GB's (722 batches and 5,724 VU1 calls a frame
+against 646 and 5,221), so the milliseconds of the two runs do not compare; runs driven by hand are no measure for
+changes of this size. Kept, since it is correct and not slower.
+
+## Race bench scene and build GD (2026-12-01)
+
+The owner recorded a race as a bench scene (pad replay on the same frames, `native/bench_run.hpp`). Baseline,
+build GC, stock clock: 20.65 frames a second over the last 1,200 VBlanks, GS thread 96% busy (GIF 27.4, GPU draw
+17.1, flush 2.6 ms a frame; 803 batches and 6,404 VU1 calls a frame), VU1 14.3 ms, game code 22.0 ms.
+
+Build GD: a batch may hold strip records and primitives together. `FrontEnd::NativeStrip` no longer ends a batch
+of primitives, and a primitive no longer ends a batch of records; the flush rules decide alone (the same rules,
+which read the registers and the snapshot). The batch keeps the draw order as runs in `Batch::segments`, and the
+renderer draws the runs in that order inside one `draw_batch`, changing only the vertex shader, the rasteriser
+state and the vertex buffers between them (`bind_prims`, `bind_strips`). The four corner vertices that carry the
+records' bounds are appended after the primitives' vertices (`Batch::stripCorner`); no primitive refers to them.
+In such a batch the texture-coordinate rounding of the front end (sprites and constant-Z triangles) is not
+applied. Switch file `strip3d.nomix`; log `[strip3d] mix= batches with records and primitives=`.
+
+Run GD (Confirmed, race bench, stock clock): 20.96 frames a second against 20.65, inside the noise; batches 803
+-> 800 a frame; 5,502 batches in 3,000 frames held records and primitives. The reason given above for short
+batches was wrong. The `[zt]` trace of run FX shows the real one: between consecutive batches of a race frame the
+texture changes (529 times alone, 281 times together with PRIM, FRAME and ALPHA), and the frame uses 437 different
+textures. About 800 state changes a frame is what the scene asks for. What can still fall is the cost of one:
+about 21 us of `draw_batch` on the GS thread per batch (17 ms a frame), and the front end's share of the 26 ms of
+GIF work. GD is kept (correct, not slower); `strip3d.nomix` turns it off.
+
+State of the frame on the race bench, build GD, milliseconds a frame: game code 21.9 (main thread 80% busy), VU1
+14.3 (was about 22 before G2 and G3), GIF 26.2, GPU draw 17.5, flush 2.6 (GS thread 96% busy, the limit).

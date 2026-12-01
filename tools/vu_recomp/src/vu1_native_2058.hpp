@@ -83,7 +83,9 @@ inline bool (*g_strip_sink)(const std::uint8_t *vu_memory, std::uint32_t base, c
 // vertex is no longer noticed (the translated program would have clamped it).
 inline std::uint32_t (*g_strip_take)(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4],
                                      std::uint32_t vertices, std::uint32_t strips, const std::uint32_t registers[7][4],
-                                     const std::uint8_t *tag) = nullptr;
+                                     const std::uint8_t *tag, std::uint32_t kind) = nullptr;
+// `kind` (NX-2026-12-01-GB): 0 = this program, 1 = the program with clipping (vu1_native_27a8.hpp), whose taker
+// must clip the strip itself. For kind 1 a token never has bit 31.
 inline void (*g_strip_kick)(std::uint32_t token, const std::uint8_t *tag, const std::uint8_t *output) = nullptr;
 
 constexpr std::uint64_t kKey2058 = 0x7c1969f9a38c9e08ull;
@@ -313,7 +315,7 @@ inline bool run_2058(ps2::Vu0Regs &r, std::uint8_t *mem) {
     // NX-2026-12-01-FZ: offer the strip before the vertex loop.
     std::uint32_t token = 0;
     if (g_strip_take && g_strip_kick)
-        token = g_strip_take(mem, base, sink_first, total, strips, sink_registers, mem + (base + 191u) * 16u);
+        token = g_strip_take(mem, base, sink_first, total, strips, sink_registers, mem + (base + 191u) * 16u, 0u);
     const bool whole_loop = token == 0u || (token & 0x80000000u) != 0u;
 
     v4f s[kMaxVertices];

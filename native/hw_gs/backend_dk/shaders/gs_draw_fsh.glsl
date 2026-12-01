@@ -3,9 +3,11 @@
 // GS pixel pipeline for one batch: texture function, fog, alpha test, FBA. Values are kept as
 // 0..255 integers in float so the GS integer rules (x * y >> 7, fog >> 8) apply directly.
 
-layout(location = 0) in vec4 vColor;
+// NX-2026-12-01-GB: colour and fog without perspective, as the GS interpolates them. Every vertex shader but the
+// clipping form of gs_strip_vsh.glsl writes w = 1, where this changes nothing.
+layout(location = 0) noperspective in vec4 vColor;
 layout(location = 1) in vec3 vStq;
-layout(location = 2) in float vFog;
+layout(location = 2) noperspective in float vFog;
 
 // Index 0: the pixel written to the frame. Index 1: the blend coefficient As / 128 (0x80 = 1.0),
 // read through DkBlendFactor_Src1Alpha.

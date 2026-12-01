@@ -35,16 +35,25 @@ constexpr std::uint32_t kSignature = 0x4E585333u;  // "NXS3": upper half of a st
 constexpr std::uint32_t kMaxVertices = 64;         // the program's buffers hold 64
 constexpr std::uint32_t kMaxStrips = 20;
 
-struct Record {
+// NX-2026-12-01-GC: a record is a head and its vertex data. A batch keeps the head and only the bytes of the
+// vertices the record has (run GB: whole records, 3.3 KiB each, were copied twice on the GS thread; memcpy was
+// 10.8% of it).
+struct Head {
     std::uint32_t number = 0;            // the marker's number
     std::uint16_t vertices = 0;
     std::uint16_t strips = 0;
     std::uint16_t count[kMaxStrips] = {};  // vertices of each strip
     std::uint32_t xyzf = 0;              // 1: the packet's vertices are XYZF2 (Z of 24 bits, fog); 0: XYZ2
+    // NX-2026-12-01-GB: 1 = a strip of the program with clipping (entry 0x27a8): vertices may lie outside the view
+    // or behind the viewer, and whoever draws the record clips it. transform() does not.
+    std::uint32_t clip = 0;
     float matrix[16] = {};               // M0, M1, M2, M3 (VF28 to VF31), four floats each
     float limit[4] = {};                 // VF24; a lane without a limit holds the largest float
     float scale[4] = {};                 // VF25
     float offset[4] = {};                // VF26
+    std::uint32_t data_at = 0;           // in a batch: where the record's vertex data starts in the batch's bytes
+};
+struct Record : Head {
     // Positions (x, y, z, unused), then texture coordinates (s, t, unused, unused), then colours (four 32-bit
     // integers, the low byte of each counts), 16 bytes each, `vertices` of each kind.
     std::uint8_t data[kMaxVertices * 48u] = {};
@@ -67,12 +76,12 @@ inline std::int32_t trunc16(float value) {
 }
 
 // The program's arithmetic in single precision. `out` receives record.vertices entries.
-inline void transform(const Record &record, ScreenVertex *out) {
+inline void transform(const Head &record, const std::uint8_t *data, ScreenVertex *out) {
     const float *m = record.matrix;
     const std::uint32_t n = record.vertices;
-    const std::uint8_t *positions = record.data;
-    const std::uint8_t *coordinates = record.data + n * 16u;
-    const std::uint8_t *colours = record.data + n * 32u;
+    const std::uint8_t *positions = data;
+    const std::uint8_t *coordinates = data + n * 16u;
+    const std::uint8_t *colours = data + n * 32u;
     float sx[kMaxVertices], sy[kMaxVertices];
     std::uint32_t k = 0;
     for (std::uint32_t strip = 0; strip < record.strips; ++strip) {
@@ -116,6 +125,68 @@ inline void transform(const Record &record, ScreenVertex *out) {
     }
 }
 
+inline void transform(const Record &record, ScreenVertex *out) { transform(record, record.data, out); }
+
+// NX-2026-12-01-GC: a range that holds the window coordinates (1/16 pixel, before XYOFFSET) of every vertex of a
+// record, and the range of its texture coordinates, from one pass over the vertices with no arithmetic but
+// comparisons: the box of the positions in object space, then its eight corners through the matrix. A corner
+// at or behind the viewer's plane gives no range (returns false: the caller takes the largest area); the
+// vertices then may or may not be behind it. Run GB: bounds(), which transforms every vertex, and the copies
+// around it were 8.5% of the GS thread. The range can be wider than the vertices', never narrower: the window
+// coordinates are a projective map of the positions, which keeps the box's corners around everything in it
+// while every corner is in front of the viewer.
+inline bool box_bounds(const Head &record, const std::uint8_t *data, std::int32_t &x0, std::int32_t &y0, std::int32_t &x1,
+                       std::int32_t &y1, float st[4]) {
+    const std::uint32_t n = record.vertices < kMaxVertices ? record.vertices : kMaxVertices;
+    if (n == 0u) return false;
+    float lo[3], hi[3];
+    std::memcpy(lo, data, 12);
+    std::memcpy(hi, data, 12);
+    const std::uint8_t *coordinates = data + static_cast<std::size_t>(record.vertices) * 16u;
+    std::memcpy(st, coordinates, 8);  // s low, t low
+    st[2] = st[0];                    // s high
+    st[3] = st[1];                    // t high
+    for (std::uint32_t k = 1; k < n; ++k) {
+        float v[3], c[2];
+        std::memcpy(v, data + k * 16u, 12);
+        std::memcpy(c, coordinates + k * 16u, 8);
+        for (int i = 0; i < 3; ++i) {
+            lo[i] = v[i] < lo[i] ? v[i] : lo[i];
+            hi[i] = v[i] > hi[i] ? v[i] : hi[i];
+        }
+        st[0] = c[0] < st[0] ? c[0] : st[0];
+        st[1] = c[1] < st[1] ? c[1] : st[1];
+        st[2] = c[0] > st[2] ? c[0] : st[2];
+        st[3] = c[1] > st[3] ? c[1] : st[3];
+    }
+    const float *m = record.matrix;
+    bool first = true;
+    for (int corner = 0; corner < 8; ++corner) {
+        const float x = (corner & 1) ? hi[0] : lo[0], y = (corner & 2) ? hi[1] : lo[1], z = (corner & 4) ? hi[2] : lo[2];
+        const float pw = ((m[3] * x + m[7] * y) + m[11] * z) + m[15];
+        if (!(pw > 1.0e-6f)) return false;
+        float px = ((m[0] * x + m[4] * y) + m[8] * z) + m[12];
+        float py = ((m[1] * x + m[5] * y) + m[9] * z) + m[13];
+        if (!(px <= record.limit[0])) px = record.limit[0];
+        if (!(py <= record.limit[1])) py = record.limit[1];
+        const float q = 1.0f / pw;
+        const float fx = (px * q * record.scale[0] + record.offset[0]) * 16.0f;
+        const float fy = (py * q * record.scale[1] + record.offset[1]) * 16.0f;
+        if (!(fx > -1048576.0f && fx < 1048576.0f && fy > -1048576.0f && fy < 1048576.0f)) return false;
+        const std::int32_t ix = static_cast<std::int32_t>(fx), iy = static_cast<std::int32_t>(fy);
+        if (first) {
+            x0 = x1 = ix;
+            y0 = y1 = iy;
+            first = false;
+        }
+        if (ix < x0) x0 = ix;
+        if (ix > x1) x1 = ix;
+        if (iy < y0) y0 = iy;
+        if (iy > y1) y1 = iy;
+    }
+    return true;
+}
+
 // NX-2026-12-01-FV: the range of the window coordinates (1/16 pixel, before XYOFFSET) of a record's vertices, by
 // the arithmetic of transform() for x and y only. Returns false when a value is not usable (the caller then
 // takes the largest area). Run FU gave a batch of records the whole scissor rectangle as its drawn area; the
@@ -129,6 +200,7 @@ inline bool bounds(const Record &record, std::int32_t &x0, std::int32_t &y0, std
         float v[4];
         std::memcpy(v, record.data + k * 16u, 16);
         const float pw = ((m[3] * v[0] + m[7] * v[1]) + m[11] * v[2]) + m[15];
+        if (record.clip && !(pw > 1.0e-6f)) return false;  // behind the viewer: no bound from this vertex
         float px = ((m[0] * v[0] + m[4] * v[1]) + m[8] * v[2]) + m[12];
         float py = ((m[1] * v[0] + m[5] * v[1]) + m[9] * v[2]) + m[13];
         const float q = 1.0f / pw;
@@ -187,7 +259,8 @@ inline void check(const Record &record, const std::uint8_t *program_output, Chec
         if (record.xyzf && apart(v.fog, (xyz[3] >> 4) & 0xFFu) > 1u) ++result.fog_differs;
         ++(dz == 0u ? result.z_same : dz <= 256u ? result.z_near : result.z_more);
         if (dz > result.worst_z) result.worst_z = dz;
-        if (v.drawing != (((xyz[3] >> 15) & 1u) == 0u)) ++result.facing_differs;
+        // (The program with clipping also holds triangles that lie outside the view: not compared.)
+        if (!record.clip && v.drawing != (((xyz[3] >> 15) & 1u) == 0u)) ++result.facing_differs;
         if (apart(v.q, stq[2]) > 4u) ++result.q_differs;
         if (v.rgba[0] != (colour[0] & 0xFFu) || v.rgba[1] != (colour[1] & 0xFFu) || v.rgba[2] != (colour[2] & 0xFFu) ||
             v.rgba[3] != (colour[3] & 0xFFu))

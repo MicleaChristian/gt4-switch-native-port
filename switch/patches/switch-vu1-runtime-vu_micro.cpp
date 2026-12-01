@@ -963,8 +963,8 @@ void report(std::uint64_t now) {
         // triangle crossed a clip plane.
         const gt4::vunative::Stats27a8 &m = gt4::vunative::g_stats_27a8;
         std::fprintf(stderr,
-                     "[vu1-native] 27a8: on=%d calls=%llu native=%llu shape=%llu consts=%llu values=%llu clipper=%llu vertices=%llu with_clipper=%llu\n",
-                     gt4_vu_native && gt4_vu_native_27a8, m.calls, m.native, m.shape, m.consts, m.values, m.clipper, m.vertices,
+                     "[vu1-native] 27a8: on=%d calls=%llu native=%llu shape=%llu consts=%llu values=%llu clipper=%llu vertices=%llu handed_over=%llu with_clipper=%llu\n",
+                     gt4_vu_native && gt4_vu_native_27a8, m.calls, m.native, m.shape, m.consts, m.values, m.clipper, m.vertices, m.skipped,
                      m.with_clipper);  // NX-2026-11-29-EJ: with_clipper: calls taken natively that ran the clipper
         // NX-2026-11-28-EC: these calls are also counted in the two lines above.
         std::fprintf(stderr, "[vu1-native] entries with prologue: on=%d 1b88 calls=%llu native=%llu | 1c78 calls=%llu native=%llu\n",
@@ -1070,17 +1070,18 @@ unsigned long long gt4_native_kick_calls[2] = {0, 0}, gt4_native_kick_done[2] = 
 // number. Not while a checker or the capture collects kicks.
 extern "C" std::uint32_t gt4_strip3d_put(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4],
                                           std::uint32_t vertices, std::uint32_t strips, const std::uint32_t registers[7][4],
-                                          const std::uint8_t *tag, const std::uint8_t *output);
+                                          const std::uint8_t *tag, const std::uint8_t *output, std::uint32_t kind);
 // NX-2026-12-01-FZ, slice G2: the record is made before the program's vertex loop (strip3d_take), which then does
 // not run; the marker is kicked where the packet would have been (strip3d_kick). Every 16th call the token asks
 // for the loop all the same and its output is compared with the record's arithmetic (gt4_strip3d_check).
 extern "C" void gt4_strip3d_check(std::uint32_t number, const std::uint8_t *output);
 extern "C" int gt4_strip3d_skip;  // 0 with `strip3d.loop`: the vertex loop always runs (slice G1)
 std::uint32_t strip3d_take(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4], std::uint32_t vertices,
-                           std::uint32_t strips, const std::uint32_t registers[7][4], const std::uint8_t *tag) {
+                           std::uint32_t strips, const std::uint32_t registers[7][4], const std::uint8_t *tag, std::uint32_t kind) {
     if (g_kick_sink) return 0u;
-    const std::uint32_t number = gt4_strip3d_put(vu_memory, base, first, vertices, strips, registers, tag, nullptr) & 0x7FFFFFFFu;
+    const std::uint32_t number = gt4_strip3d_put(vu_memory, base, first, vertices, strips, registers, tag, nullptr, kind) & 0x7FFFFFFFu;
     if (number == 0u) return 0u;
+    if (kind != 0u) return number;  // NX-2026-12-01-GB: the program with clipping is never run for a check
     return (!gt4_strip3d_skip || (number & 15u) == 0u) ? number | 0x80000000u : number;
 }
 void strip3d_kick(std::uint32_t token, const std::uint8_t *tag, const std::uint8_t *output) {
@@ -1098,7 +1099,7 @@ void strip3d_kick(std::uint32_t token, const std::uint8_t *tag, const std::uint8
 bool strip3d_sink(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4], std::uint32_t vertices,
                   std::uint32_t strips, const std::uint32_t registers[7][4], const std::uint8_t *tag, const std::uint8_t *output) {
     if (g_kick_sink) return false;
-    const std::uint32_t number = gt4_strip3d_put(vu_memory, base, first, vertices, strips, registers, tag, output);
+    const std::uint32_t number = gt4_strip3d_put(vu_memory, base, first, vertices, strips, registers, tag, output, 0u);
     if (number == 0u) return false;
     std::uint64_t tag_low;
     std::memcpy(&tag_low, tag, 8);

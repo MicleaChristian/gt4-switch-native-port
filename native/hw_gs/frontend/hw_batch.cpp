@@ -60,6 +60,9 @@ void Batch::Clear() {
     vertices.clear();
     prims.clear();
     strips.clear();
+    stripData.clear();
+    segments.clear();
+    stripCorner = -1;
     drawRect = PixelRect{};
     cls = PrimClass::Invalid;
     trace = VertexTrace{};

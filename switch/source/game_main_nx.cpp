@@ -17,6 +17,8 @@ extern "C" {
 // NX-2026-12-01-FT: native 3D path, strips transformed by the GPU (switch/source/strip3d_nx.cpp)
 extern int gt4_strip3d;
 extern int gt4_strip3d_skip;  // NX-2026-12-01-FZ
+extern int gt4_strip3d_clip;  // NX-2026-12-01-GB
+extern int gt4_gs_strip_mix;  // NX-2026-12-01-GD, native/hw_gs/frontend/hw_gs_registers.cpp
 extern int gt4_strip3d_flip, gt4_strip3d_nocull;  // native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_z_merge;                           // NX-2026-12-01-FW, writeback_dk.cpp
 extern int gt4_zt_state;                          // NX-2026-12-01-FX, writeback_dk.cpp: depth trace of one frame
@@ -656,6 +658,8 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     const bool cpu = std::filesystem::exists(dir / "strip3d.cpu");
     if (std::filesystem::exists(dir / "strip3d.off")) gt4_strip3d = 0;
     if (std::filesystem::exists(dir / "strip3d.loop")) gt4_strip3d_skip = 0;
+    if (std::filesystem::exists(dir / "strip3d.noclip")) gt4_strip3d_clip = 0;
+    if (std::filesystem::exists(dir / "strip3d.nomix")) gt4_gs_strip_mix = 0;
     if (std::filesystem::exists(dir / "strip3d.flip")) gt4_strip3d_flip = 1;
     if (std::filesystem::exists(dir / "strip3d.nocull")) gt4_strip3d_nocull = 1;
     if (std::filesystem::exists(dir / "zmerge.off")) gt4_z_merge = 0;

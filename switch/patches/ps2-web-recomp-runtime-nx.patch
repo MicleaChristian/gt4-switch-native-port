@@ -830,7 +830,7 @@ index 4ceb9e7..759710b 100644
  
  }
 diff --git a/runtime/src/gs/queue.cpp b/runtime/src/gs/queue.cpp
-index 316ff9c..79e9cd0 100644
+index 316ff9c..e737c40 100644
 --- a/runtime/src/gs/queue.cpp
 +++ b/runtime/src/gs/queue.cpp
 @@ -3,6 +3,7 @@
@@ -877,7 +877,7 @@ index 316ff9c..79e9cd0 100644
  
  namespace ps2::gs::queue {
  
-@@ -24,7 +54,258 @@ namespace {
+@@ -24,7 +54,266 @@ namespace {
  
  constexpr std::uint64_t align16(std::uint64_t n) { return (n + 15) & ~15ull; }
  
@@ -1100,6 +1100,14 @@ index 316ff9c..79e9cd0 100644
 +            return kFormRef;
 +        }
 +        e.streak = 0;  // a reference was found changed since: prove it again
++        // NX-2026-12-01-GA: and its place in the arena is not to be replayed. When the consumer finds a reference
++        // changed it copies what the source holds at that moment into the place, but this entry still has the
++        // hash of the bytes the game sent. Runs FU and FZ (race): the game rewrote a buffer while the consumer read
++        // it and then sent the old bytes again; the hash matched, the place was replayed, and it held the bytes
++        // read in between, on every send from then on: the textures whose palettes lie in that buffer turned to
++        // noise and stayed so. Which entry the consumer hit is not known here, so every trusted entry gives up
++        // its place after a revoke and is stored again from the bytes the game sends.
++        e.alloc = 0;
 +    }
 +    std::uint64_t h0, h1;
 +    dedupe_hash(data, bytes, h0, h1);
@@ -1136,7 +1144,7 @@ index 316ff9c..79e9cd0 100644
  thread_local Role g_role = Role::Emulation;
  
  #if defined(__linux__) && !defined(__EMSCRIPTEN__)
-@@ -85,13 +366,33 @@ void Ring::start(std::size_t capacity) {
+@@ -85,13 +374,33 @@ void Ring::start(std::size_t capacity) {
  }
  
  void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) {
@@ -1173,7 +1181,7 @@ index 316ff9c..79e9cd0 100644
              if (pad) {
                  const Header wrap{kWrap, 0, 0, 0};
                  std::memcpy(buffer_.get() + pos, &wrap, sizeof wrap);
-@@ -102,13 +403,37 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
+@@ -102,13 +411,37 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
          producer_waiting_.store(1);
          if (head + pad + need - tail_.load() > capacity_) wait(freed_, seen);
      }
@@ -1213,7 +1221,7 @@ index 316ff9c..79e9cd0 100644
  }
  
  bool Ring::peek(Header &header, const std::uint8_t *&payload) {
-@@ -119,6 +444,42 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
+@@ -119,6 +452,42 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
          std::memcpy(&header, buffer_.get() + pos, sizeof header);
          if (header.type != kWrap) {
              payload = buffer_.get() + pos + sizeof header;
@@ -1256,7 +1264,7 @@ index 316ff9c..79e9cd0 100644
              return true;
          }
          tail += capacity_ - pos;
-@@ -128,6 +489,19 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
+@@ -128,6 +497,19 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
  }
  
  void Ring::pop(const Header &header) {
@@ -1276,7 +1284,7 @@ index 316ff9c..79e9cd0 100644
      tail_.store(tail_.load(std::memory_order_relaxed) + sizeof(Header) + align16(header.bytes), std::memory_order_release);
      freed_.fetch_add(1);
      if (producer_waiting_.exchange(0)) notify(freed_);
-@@ -152,6 +526,27 @@ void Ring::wait_for_work(int timeout_ms) {
+@@ -152,6 +534,27 @@ void Ring::wait_for_work(int timeout_ms) {
      futex_wait(posted_, seen, timeout_ms);
  #else
      (void)seen;

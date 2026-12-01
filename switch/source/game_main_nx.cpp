@@ -16,6 +16,7 @@ extern "C" int gt4_pgl_native;  // NX-2026-12-01-FO: switch/source/pgl_native_nx
 extern "C" {
 // NX-2026-12-01-FT: native 3D path, strips transformed by the GPU (switch/source/strip3d_nx.cpp)
 extern int gt4_strip3d;
+extern int gt4_strip3d_skip;  // NX-2026-12-01-FZ
 extern int gt4_strip3d_flip, gt4_strip3d_nocull;  // native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_z_merge;                           // NX-2026-12-01-FW, writeback_dk.cpp
 extern int gt4_zt_state;                          // NX-2026-12-01-FX, writeback_dk.cpp: depth trace of one frame
@@ -654,6 +655,7 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     const std::filesystem::path dir(app);
     const bool cpu = std::filesystem::exists(dir / "strip3d.cpu");
     if (std::filesystem::exists(dir / "strip3d.off")) gt4_strip3d = 0;
+    if (std::filesystem::exists(dir / "strip3d.loop")) gt4_strip3d_skip = 0;
     if (std::filesystem::exists(dir / "strip3d.flip")) gt4_strip3d_flip = 1;
     if (std::filesystem::exists(dir / "strip3d.nocull")) gt4_strip3d_nocull = 1;
     if (std::filesystem::exists(dir / "zmerge.off")) gt4_z_merge = 0;
@@ -663,7 +665,7 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     }
     std::fprintf(stderr, "[gt4-switch] zmerge: %d (24-bit and 32-bit Z on one buffer share a depth buffer)\n", gt4_z_merge);
     gt4_strip3d_install(cpu ? 0 : 1);
-    std::fprintf(stderr, "[gt4-switch] strip3d: on=%d transform=%s flip=%d nocull=%d\n", gt4_strip3d, cpu ? "cpu" : "gpu",
+    std::fprintf(stderr, "[gt4-switch] strip3d: on=%d skip_loop=%d transform=%s flip=%d nocull=%d\n", gt4_strip3d, gt4_strip3d_skip, cpu ? "cpu" : "gpu",
                  gt4_strip3d_flip, gt4_strip3d_nocull);
   }
   // NX-2026-12-01-FM: call census for the native renderer work (census_nx.cpp); measurement only.

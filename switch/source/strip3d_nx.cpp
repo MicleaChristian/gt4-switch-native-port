@@ -22,6 +22,7 @@
 
 extern "C" {
 int gt4_strip3d = 1;  // 0 with `strip3d.off`
+int gt4_strip3d_skip = 1;  // NX-2026-12-01-FZ, slice G2: 0 with `strip3d.loop` (the VU thread runs the vertex loop of every call)
 // native/hw_gs/frontend/hw_gs_registers.cpp
 extern const void *(*gt4_gs_strip_fetch_hook)(std::uint32_t number);
 extern int gt4_gs_strip_gpu;                       // 1: the renderer transforms; 0 with `strip3d.cpu`
@@ -73,16 +74,22 @@ std::uint32_t gt4_strip3d_put(const std::uint8_t *vu_memory, std::uint32_t base,
   if (!gt4_strip3d || vertices == 0u || vertices > gt4::strip3d::kMaxVertices || strips == 0u ||
       strips > gt4::strip3d::kMaxStrips)
     return 0u;
-  std::uint32_t number = g_sent.load(std::memory_order_relaxed) + 1u;
+  std::uint32_t number = (g_sent.load(std::memory_order_relaxed) + 1u) & 0x7FFFFFFFu;  // bit 31 is free for the caller
   if (number == 0u) number = 1u;
   Record &slot = g_ring[number & (kRecords - 1u)];
   __atomic_store_n(&slot.number, 0u, __ATOMIC_RELEASE);
   gt4::strip3d::fill(slot, vu_memory, base, first, vertices, strips, registers, tag);
-  if ((number & 15u) == 0u) gt4::strip3d::check(slot, output, g_check);
+  if (output && (number & 15u) == 0u) gt4::strip3d::check(slot, output, g_check);
   __atomic_store_n(&slot.number, number, __ATOMIC_RELEASE);
   g_sent.store(number, std::memory_order_relaxed);
   g_vertices.fetch_add(vertices, std::memory_order_relaxed);
   return number;
+}
+
+// VU thread, NX-2026-12-01-FZ: the program's output for a record made a moment ago (every 16th).
+void gt4_strip3d_check(std::uint32_t number, const std::uint8_t *output) {
+  const Record &slot = g_ring[number & (kRecords - 1u)];
+  if (slot.number == number) gt4::strip3d::check(slot, output, g_check);
 }
 
 void gt4_strip3d_install(int gpu) {
@@ -95,9 +102,9 @@ void gt4_strip3d_report(unsigned long long frame) {
   const gt4::strip3d::Check k = g_check;  // a torn read only blurs one line
   if (frame == 0 || frame % 600u != 0u) return;
   std::fprintf(stderr,
-               "[strip3d] f=%llu on=%d gpu=%d sent=%u seen=%u lost=%u vertices=%llu | front end: to_renderer=%llu own=%llu "
+               "[strip3d] f=%llu on=%d gpu=%d skip_loop=%d sent=%u seen=%u lost=%u vertices=%llu | front end: to_renderer=%llu own=%llu "
                "batches=%llu dropped=%llu | renderer: batches=%llu records=%llu strips=%llu vertices=%llu\n",
-               frame, gt4_strip3d, gt4_gs_strip_gpu, g_sent.load(std::memory_order_relaxed),
+               frame, gt4_strip3d, gt4_gs_strip_gpu, gt4_strip3d_skip, g_sent.load(std::memory_order_relaxed),
                g_seen.load(std::memory_order_relaxed), g_lost.load(std::memory_order_relaxed),
                static_cast<unsigned long long>(g_vertices.load(std::memory_order_relaxed)), gt4_gs_strip_counts[0],
                gt4_gs_strip_counts[1], gt4_gs_strip_counts[2], gt4_gs_strip_counts[3], gt4_strip3d_backend[0],

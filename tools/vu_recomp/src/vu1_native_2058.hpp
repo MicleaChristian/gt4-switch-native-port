@@ -60,6 +60,7 @@ namespace gt4::vunative {
 
 struct Stats2058 {
     unsigned long long calls = 0, native = 0, shape = 0, consts = 0, values = 0, vertices = 0;
+    unsigned long long skipped = 0;  // NX-2026-12-01-FZ: calls whose vertex loop did not run
 };
 inline Stats2058 g_stats_2058;
 
@@ -71,6 +72,19 @@ inline Stats2058 g_stats_2058;
 inline bool (*g_strip_sink)(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4],
                             std::uint32_t vertices, std::uint32_t strips, const std::uint32_t registers[7][4],
                             const std::uint8_t *tag, const std::uint8_t *output) = nullptr;
+
+// NX-2026-12-01-FZ, native 3D path, slice G2: the strip is taken before the vertex loop runs, so the loop need
+// not run at all. g_strip_take gets what g_strip_sink gets except the output, and returns 0 (not taken: the
+// call goes on as without it) or a token. With a token the program's packet is not kicked; g_strip_kick is
+// called in its place, after the kick of VI14. Bit 31 of the token asks for the vertex loop to run all the
+// same (to check the taker's arithmetic against it); g_strip_kick then gets the program's output, else null.
+// Without bit 31 only the registers the program leaves behind are computed (the last three vertices of the
+// last strip); the output quadwords in VU memory are not written, and a value that is not finite in an earlier
+// vertex is no longer noticed (the translated program would have clamped it).
+inline std::uint32_t (*g_strip_take)(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4],
+                                     std::uint32_t vertices, std::uint32_t strips, const std::uint32_t registers[7][4],
+                                     const std::uint8_t *tag) = nullptr;
+inline void (*g_strip_kick)(std::uint32_t token, const std::uint8_t *tag, const std::uint8_t *output) = nullptr;
 
 constexpr std::uint64_t kKey2058 = 0x7c1969f9a38c9e08ull;
 constexpr std::uint32_t kEntry2058 = 0x2058u;
@@ -183,6 +197,51 @@ __attribute__((noinline)) inline bool vertices(const Vu0Regs &r, std::uint8_t *m
     return !(nan[0] | nan[1] | nan[2] | nan[3]) && !(bad_z != bad_z);
 }
 
+// NX-2026-12-01-FZ: what vertices() leaves in `s` and `flags_last` for the last three vertices of the last
+// strip, by the same operations, without the outputs. `first_of_last` is the index of the last strip's first
+// vertex, `count_of_last` its number of vertices (at least 3), `total` the number of vertices of the call.
+__attribute__((noinline)) inline bool vertices_tail(const Vu0Regs &r, const std::uint8_t *mem, const Consts &c, std::uint32_t base,
+                                                   std::uint32_t first_of_last, std::uint32_t count_of_last, std::uint32_t total,
+                                                   v4f *s, std::uint32_t &flags_last, v4u &last_xyz) {
+    const FlushToZero flush;
+    v4f bad = {0.0f, 0.0f, 0.0f, 0.0f};
+    float bad_z = 0.0f;
+    std::uint32_t flags = 0;
+    for (std::uint32_t k = total - 3u; k < total; ++k) {
+        const v4f v = (v4f)(k == 0 ? vload(r.vf[2]) : load_q(mem, base + k - 1u));
+        v4f p = c.m0 * v[0];
+        p = p + c.m1 * v[1];
+        p = p + c.m2 * v[2];
+        p = p + c.m3;
+        bad += p * 0.0f;
+        const v4u le = (v4u)(p <= c.limit) | c.no_limit;
+        const v4f clamped = (v4f)(((v4u)p & le) | ((v4u)c.limit & ~le));
+        const float q = fin(ps2::fp::div(c.one, ((v4u)p)[3]).value);
+        const v4f sk = clamped * q;
+        s[k] = sk;
+        bad += sk * 0.0f;
+    }
+    {
+        const std::uint32_t k = total - 1u, j = count_of_last - 1u;
+        (void)first_of_last;
+        const v4f older = s[k - 2] - s[k - 1], newer = s[k - 1] - s[k];
+        const float a = (j & 1u) ? newer[0] * older[1] : older[0] * newer[1];
+        const float b = (j & 1u) ? older[0] * newer[1] : newer[0] * older[1];
+        const float z = a - b;
+        bad_z += z * 0.0f;
+        std::uint32_t zb;
+        std::memcpy(&zb, &z, 4);
+        flags = ((zb >> 31) ? 0x20u : 0u) | ((zb & 0x7F800000u) == 0u ? 0x02u : 0u);
+        // The XYZ quadword the program writes for the last vertex (it reads it back into VF17).
+        const v4f u = s[k] * c.scale + (flags != 0u ? c.offset_hold : c.offset_draw);
+        bad += u * 0.0f;
+        last_xyz = vftoi((v4u)u, 4);
+    }
+    flags_last = flags;
+    const v4u nan = (v4u)(bad != bad);
+    return !(nan[0] | nan[1] | nan[2] | nan[3]) && !(bad_z != bad_z);
+}
+
 }  // namespace detail2058
 
 // Runs the program natively. Returns false, with no register changed, when the call has to go
@@ -251,9 +310,21 @@ inline bool run_2058(ps2::Vu0Regs &r, std::uint8_t *mem) {
         for (int i = 0; i < 7; ++i) std::memcpy(sink_registers[i], r.vf[sources[i]].w, 16);
     }
 
+    // NX-2026-12-01-FZ: offer the strip before the vertex loop.
+    std::uint32_t token = 0;
+    if (g_strip_take && g_strip_kick)
+        token = g_strip_take(mem, base, sink_first, total, strips, sink_registers, mem + (base + 191u) * 16u);
+    const bool whole_loop = token == 0u || (token & 0x80000000u) != 0u;
+
     v4f s[kMaxVertices];
     std::uint32_t flags_last = 0;
-    if (!vertices(r, mem, c, base, strips, s, flags_last)) return ++st.values, false;
+    v4u last_xyz = v4u{0u, 0u, 0u, 0u};
+    if (whole_loop) {
+        if (!vertices(r, mem, c, base, strips, s, flags_last)) return ++st.values, false;
+    } else {
+        if (!vertices_tail(r, mem, c, base, last_first, last_count, total, s, flags_last, last_xyz)) return ++st.values, false;
+        ++st.skipped;
+    }
 
     // The registers the program leaves behind. N = total; the pipeline had vertex N scaled,
     // vertex N + 1 transformed and vertex N + 2 loaded when it stopped. The translated program's
@@ -299,7 +370,7 @@ inline bool run_2058(ps2::Vu0Regs &r, std::uint8_t *mem) {
     vstore(r.vf[11], load_q(mem, base + 127u + n));
     vstore(r.vf[15], vsubn((v4u)s[even - 1u], (v4u)s[even]));
     vstore(r.vf[16], vsubn((v4u)s[odd - 1u], (v4u)s[odd]));
-    vstore(r.vf[17], load_q(mem, out + 3u * n));
+    vstore(r.vf[17], whole_loop ? load_q(mem, out + 3u * n) : last_xyz);
     vstore(r.vf[18], vaddn(v4u{0u, 0u, 0u, 0x3F800000u}, vfix(vsplat(0xFFFFFFFFu))));
     vstore(r.vf[22], load_q(mem, base + 191u));
     vstore(r.vf[27], n27);
@@ -322,7 +393,9 @@ inline bool run_2058(ps2::Vu0Regs &r, std::uint8_t *mem) {
     r.tpc = 8912u;
     store_q(mem, out, load_q(mem, base + 191u));
     if (r.vi[14] != 0) ps2::vu::kick(1, r.vi[14]);
-    if (!(g_strip_sink && g_strip_sink(mem, base, sink_first, total, strips, sink_registers, mem + out * 16u, mem + (out + 1u) * 16u)))
+    if (token != 0u)
+        g_strip_kick(token, mem + out * 16u, whole_loop ? mem + (out + 1u) * 16u : nullptr);
+    else if (!(g_strip_sink && g_strip_sink(mem, base, sink_first, total, strips, sink_registers, mem + out * 16u, mem + (out + 1u) * 16u)))
         ps2::vu::kick(1, out);
     ++st.native;
     st.vertices += n;

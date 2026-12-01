@@ -957,8 +957,8 @@ void report(std::uint64_t now) {
         // NX-2026-11-28-DO: totals since start of the hand-written program 0x2058. `shape`,
         // `consts` and `values` count calls handed to the translated program and why.
         const gt4::vunative::Stats2058 &n = gt4::vunative::g_stats_2058;
-        std::fprintf(stderr, "[vu1-native] 2058: on=%d calls=%llu native=%llu shape=%llu consts=%llu values=%llu vertices=%llu\n",
-                     gt4_vu_native, n.calls, n.native, n.shape, n.consts, n.values, n.vertices);
+        std::fprintf(stderr, "[vu1-native] 2058: on=%d calls=%llu native=%llu shape=%llu consts=%llu values=%llu vertices=%llu loop_skipped=%llu\n",
+                     gt4_vu_native, n.calls, n.native, n.shape, n.consts, n.values, n.vertices, n.skipped);
         // NX-2026-11-28-EA: `clipper` counts calls handed to the translated program because a
         // triangle crossed a clip plane.
         const gt4::vunative::Stats27a8 &m = gt4::vunative::g_stats_27a8;
@@ -1071,6 +1071,30 @@ unsigned long long gt4_native_kick_calls[2] = {0, 0}, gt4_native_kick_done[2] = 
 extern "C" std::uint32_t gt4_strip3d_put(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4],
                                           std::uint32_t vertices, std::uint32_t strips, const std::uint32_t registers[7][4],
                                           const std::uint8_t *tag, const std::uint8_t *output);
+// NX-2026-12-01-FZ, slice G2: the record is made before the program's vertex loop (strip3d_take), which then does
+// not run; the marker is kicked where the packet would have been (strip3d_kick). Every 16th call the token asks
+// for the loop all the same and its output is compared with the record's arithmetic (gt4_strip3d_check).
+extern "C" void gt4_strip3d_check(std::uint32_t number, const std::uint8_t *output);
+extern "C" int gt4_strip3d_skip;  // 0 with `strip3d.loop`: the vertex loop always runs (slice G1)
+std::uint32_t strip3d_take(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4], std::uint32_t vertices,
+                           std::uint32_t strips, const std::uint32_t registers[7][4], const std::uint8_t *tag) {
+    if (g_kick_sink) return 0u;
+    const std::uint32_t number = gt4_strip3d_put(vu_memory, base, first, vertices, strips, registers, tag, nullptr) & 0x7FFFFFFFu;
+    if (number == 0u) return 0u;
+    return (!gt4_strip3d_skip || (number & 15u) == 0u) ? number | 0x80000000u : number;
+}
+void strip3d_kick(std::uint32_t token, const std::uint8_t *tag, const std::uint8_t *output) {
+    const std::uint32_t number = token & 0x7FFFFFFFu;
+    if (output && (number & 15u) == 0u) gt4_strip3d_check(number, output);
+    std::uint64_t tag_low;
+    std::memcpy(&tag_low, tag, 8);
+    std::uint64_t packet[4];
+    packet[0] = 1ull | (1ull << 15) | (tag_low & (0xFFFull << 46)) | (1ull << 60);  // 1 loop, end of packet, PRE and PRIM, 1 register
+    packet[1] = 0xEull;                                                             // A+D
+    packet[2] = (0x4E585333ull << 32) | number;                                     // gt4::strip3d::kSignature
+    packet[3] = 0x7Full;                                                            // NOP
+    gif::transfer(1, reinterpret_cast<const std::uint8_t *>(packet), 2);
+}
 bool strip3d_sink(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4], std::uint32_t vertices,
                   std::uint32_t strips, const std::uint32_t registers[7][4], const std::uint8_t *tag, const std::uint8_t *output) {
     if (g_kick_sink) return false;
@@ -1090,7 +1114,10 @@ bool strip3d_sink(const std::uint8_t *vu_memory, std::uint32_t base, const std::
 
 void aot_run_compiled(const gt4::vugen::ProgramEntry &program) {
 #if defined(__SWITCH__)
-    if (!gt4::vunative::g_strip_sink) gt4::vunative::g_strip_sink = strip3d_sink;  // NX-2026-12-01-FT
+    if (!gt4::vunative::g_strip_take) {  // NX-2026-12-01-FZ (was g_strip_sink = strip3d_sink, slice G1)
+        gt4::vunative::g_strip_kick = strip3d_kick;
+        gt4::vunative::g_strip_take = strip3d_take;
+    }
     // NX-2026-11-28-DO: hand-written program in place of the translated one
     // (tools/vu_recomp/src/vu1_native_2058.hpp). It returns false, with nothing changed that the
     // translated program does not rewrite, for a call it does not take. Off with `vunative.off`.

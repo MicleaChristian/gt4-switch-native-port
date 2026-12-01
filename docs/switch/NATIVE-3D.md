@@ -21,8 +21,8 @@ vertex transform on the GPU. Labels: Confirmed, Reading (read from code, not yet
 
 | Slice | Change | State |
 |---|---|---|
-| G1 | Strips of the no-clipping loop (`0x2058`, `0x1b88`, `0x1b60`) transformed by the GPU; the VU thread still runs the program, only its packet is replaced | build FT |
-| G2 | The VU thread stops running the vertex loop for those strips (only the registers the program leaves behind are computed) | after G1 is right on the console |
+| G1 | Strips of the no-clipping loop (`0x2058`, `0x1b88`, `0x1b60`) transformed by the GPU; the VU thread still runs the program, only its packet is replaced | works on the console (run FV) |
+| G2 | The VU thread stops running the vertex loop for those strips (only the registers the program leaves behind are computed) | works on the console (run GA) |
 | G3 | The clipping loop (`0x27a8`, `0x1c78`, `0x1c50`) the same way: the GPU clips, so the guard-band test, the clipper and its re-entries are not needed | |
 | G4 | The lighting loops (`0x10a8`, `0x0418`, `0x0b48`, `0x1508`) in the vertex shader | |
 | G5 | The seam moves up to `0x0049D328`: the model's VIF data is read once into GPU vertex buffers, and a shape is drawn from them with the matrices of the PGL state. No VIF unpack, no VU1, no GIF packet for 3D shapes | needs a race call census |
@@ -134,3 +134,53 @@ of the record is the later form.
     test on (`native/hw_gs/pixel/hw_gs_pixel.cpp`); `depth_use` in `writeback_dk.cpp` now does the same. Owner on
     run FY: cars are no longer seen through walls.
 - Runs FX and FY were made with the console overclocked: their frame rates are not results.
+
+## Slice G2 (build NX-2026-12-01-FZ)
+
+**What changes.** `run_2058` offers the strip before its vertex loop (`g_strip_take`). When it is taken, the loop
+does not run: `vertices_tail` computes the last three vertices of the last strip, which is all the registers the
+program leaves behind depend on (VF4 to VF18, the facing flags, and VF17, which the program reads back from its
+last output quadword). The output quadwords in VU memory are not written. The marker is kicked where the packet
+would have been (`g_strip_kick`), after the kick of VI14. Every 16th call the loop runs all the same and its
+output is compared with the record's arithmetic, so the `[strip3d] check` line stays.
+
+**PC check (Confirmed).** `vu1replay` with `VU1NATIVE=1 VU1CHAIN=1 VU1STRIPSKIP=1`: race capture 807 records, New
+York capture 3,656 records. Registers identical in every record. VU memory and kicks differ in exactly the calls
+whose loop was skipped (144 and 676): the output area and the packet, as intended.
+
+**What is not checked.** Whether a later call reads the output quadwords of an earlier one (the harness replays
+one call chain at a time). A value that is not finite in a vertex other than the last three is no longer noticed
+(the translated program clamped it; 4 such calls in 1.3 million in run EA).
+
+**Switch file.** `strip3d.loop`: the loop runs in every call (slice G1). Log: `[vu1-native] 2058: ...
+loop_skipped=` and `skip_loop=` in the `[strip3d]` line.
+
+**Expected.** Less VU1 time for entry 0x2058 and the entries that lead into it. The GS thread now does the bounds
+of every record (x and y of every vertex), which is part of what the VU thread saved; a bounding box per record
+is the later form. The larger gains are G3 (strips with clipping) and G4 (lighting loops).
+
+## Run FZ and build GA (2026-12-01)
+
+Run FZ (Confirmed): slice G2 ran as built. `loop_skipped=988834` of 1,054,756 calls, `sent=940499 lost=0`, check
+facing 24 of 2,138,337 vertices, geometry right. The track's textures turned to noise as in run FU: shapes in the
+textures still visible, colours random, which is right texels with a wrong palette.
+
+Cause (Confirmed on the PC, Reading for the console): not in the 3D path. The by-reference form of the queue
+(build FL, `gs/queue.cpp` of the runtime) sends a trusted payload as its address and hash; the GS-side reader
+hashes the source when it takes the packet and, when the bytes have changed, copies the source into the arena
+place. The sender's entry kept the hash of the old bytes and that place. When the game then sent the old bytes
+again (it rewrites its texture buffers while streaming), the hash matched and the place was replayed with the
+bytes read in between, on every send from then on. `[ring-byref] changed` per window: FU 0 0 1 0 2 and FZ
+0 0 0 1 0 5 (noise), FV 0 0 1 1 1 and FW 0 1 0 2 0 (no noise: it also needs the source to go back to its old
+bytes and palettes to lie in it). So the area fix of build FV is not shown to have been what cured FU.
+
+Build GA: after a revoke every trusted entry gives up its arena place and is stored again from the bytes the game
+sends. PC test `tools/emu-debug/ring_byref_race_test.cpp`: before, 150 of 150 packets after the rewrite were
+wrong; after, 0. The packet that is on the way during the rewrite can still carry the bytes read in between, for
+that one send (accepted when FL was built).
+
+Run GA (Confirmed): the owner reports a good picture over a race of 6,000 frames. `[ring-byref] changed` per
+window 0 0 0 0 0 0 1 0 0 1: a reference was found changed twice and no texture went wrong. Slice G2:
+`loop_skipped=834721` of 890,369 calls, `lost=0`. Entry 0x2058 on the VU thread: 4.5 us a call (run FV, with the
+loop: 8.6). What is left of a call is the copy of its input into the record (up to 3 KiB) and the three tail
+vertices. The frame rate was not measured against a build without G2.

@@ -12,6 +12,9 @@
 
 extern "C" {
 extern int gt4_nx_single_window; // NX-2026-11-27-CL: native/platform/nx/deko3d_present.cpp
+// NX bench: set by game_main_nx.cpp when a bench replay reached its end. The program then quits to the
+// home menu instead of showing the launcher, so an unattended bench run ends with nothing left open.
+int gt4_nx_bench_ended = 0;
 }
 
 using gt4::switch_app::AppSettings;
@@ -81,6 +84,8 @@ int main(int argc, char *argv[]) {
     status = (rc == 0) ? RuntimeStatus::Ready : RuntimeStatus::Failed;
     gt4::switch_app::present_init(settings);
   }
+
+  if (gt4_nx_bench_ended) running = false;
 
   while (running) {
 #if defined(__SWITCH__)

@@ -39,7 +39,8 @@ COREGS_OBJS := \
   $(BUILD)/hw_gs_registers.o $(BUILD)/hw_gif_parser.o $(BUILD)/hw_transfers.o \
   $(BUILD)/hw_batch.o $(BUILD)/hw_front_end.o \
   $(BUILD)/hw_gs_pixel.o $(BUILD)/hw_gs_display.o \
-  $(BUILD)/coregs_nx.o $(BUILD)/race_display.o $(BUILD)/perf_nx.o
+  $(BUILD)/coregs_nx.o $(BUILD)/race_display.o $(BUILD)/perf_nx.o $(BUILD)/input_recording.o $(BUILD)/census_nx.o \
+  $(BUILD)/pgl_native_nx.o
 
 # Switch headers included by patched donor sources, CoreGS and the app. Objects that miss one of these
 # keep stale slot numbers or struct layouts, so every runtime/CoreGS/app object depends on all of them.
@@ -51,6 +52,10 @@ $(RUNTIME_OBJS) $(COREGS_OBJS) $(addprefix $(BUILD)/,$(CPPFILES:.cpp=.o)) $(addp
 
 VU1_PARTS := $(shell ls "$(VU1_GEN)"/vu1_generated_*.cpp 2>/dev/null)
 VU1_OBJS  := $(BUILD)/vu1_generated_table.o $(addprefix $(BUILD)/vu1_,$(addsuffix .o,$(basename $(notdir $(VU1_PARTS)))))
+# NX-2026-11-29-EU: generated VU0 micro programs (gt4_vu_recomp --unit 0, 14 VCALLMS entries; the table of the
+# PC slice 160). Their four-lane arithmetic is switch/include/ps2/fp4.hpp.
+VU0_GEN   := ../private/switch-vu0-gen
+VU0_OBJS  := $(BUILD)/vu0_generated.o
 
 # UAM → DKSH → embedded headers for WritebackDk draw shaders.
 UAM ?= $(DEVKITPRO)/tools/bin/uam
@@ -115,6 +120,8 @@ $(BUILD)/vu1_generated_table.o: $(VU1_GEN)/vu1_generated.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -Wno-unused-label -Wno-unused-variable -c "$<" -o "$@"
 $(BUILD)/vu1_%.o: $(VU1_GEN)/%.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -Wno-unused-label -Wno-unused-variable -c "$<" -o "$@"
+$(BUILD)/vu0_generated.o: $(VU0_GEN)/vu0_generated.cpp include/ps2/fp4.hpp $(NATIVE)/vu0_macro_fast.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS_RT) -Wno-unused-label -Wno-unused-variable -c "$<" -o "$@"
 
 $(BUILD)/gif_nx.cpp: $(RUNTIME_SRC)/gs/gif.cpp $(TOOLS_DIR)/patch-gif-coregs.py | $(BUILD)
 	@python "$(TOOLS_DIR)/patch-gif-coregs.py" "$<" "$@"
@@ -150,16 +157,36 @@ $(BUILD)/rt_iop_sif.o: $(RUNTIME_SRC)/iop/sif.cpp | $(BUILD)
 $(BUILD)/rt_iop_cdvdfsv.o: $(RUNTIME_SRC)/iop/cdvdfsv.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 
-$(BUILD)/ee_%.o: $(EE_DIR_REL)/%.cpp | $(BUILD)
-	$(CXX) $(CXXFLAGS_RT) -Wno-unused-label -Wno-unused-variable -c "$<" -o "$@"
+# NX-2026-11-29-FA: profile-guided optimisation of the translated EE units (P3, pulled into P1 by the
+# owner). EE_PROFILE_FLAGS go to the EE units only: the training build passes -fprofile-generate
+# (edge counts only, counters in the section gt4_gcov_info), the build after it -fprofile-use with
+# the .gcda files next to the objects. PGO_DEFS (game_main_nx.cpp) and PGO_LDLIBS (link) are set by
+# the training build: -DGT4_PGO_GENERATE=1 and -lgcov. Empty by default: the build is as before.
+EE_PROFILE_FLAGS ?=
+PGO_DEFS ?=
+PGO_LDLIBS ?=
 
-$(BUILD)/game_main_nx.o: source/game_main_nx.cpp | $(BUILD)
+$(BUILD)/ee_%.o: $(EE_DIR_REL)/%.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS_RT) $(EE_PROFILE_FLAGS) -Wno-unused-label -Wno-unused-variable -c "$<" -o "$@"
+
+# NX bench (native/bench_run.hpp): the pad recorder and player of the PC build, and the build id for the result line.
+$(BUILD)/input_recording.o: $(NATIVE)/input_recording.cpp $(NATIVE)/input_recording.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
+
+$(BUILD)/game_main_nx.o: source/game_main_nx.cpp $(NATIVE)/bench_run.hpp $(NATIVE)/input_recording.hpp \
+  $(BUILD)/gt4_nx_build_id.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS_RT) $(PGO_DEFS) -c "$<" -o "$@"
 
 $(BUILD)/vu_register_stub.o: source/vu_register_stub.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 
 $(BUILD)/coregs_nx.o: source/coregs_nx.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
+
+$(BUILD)/pgl_native_nx.o: source/pgl_native_nx.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
+
+$(BUILD)/census_nx.o: source/census_nx.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 
 $(BUILD)/perf_nx.o: source/perf_nx.cpp include/perf_nx.hpp | $(BUILD)
@@ -203,8 +230,8 @@ $(BUILD)/hw_gs_pixel.o: $(HW_GS)/pixel/hw_gs_pixel.cpp | $(BUILD)
 $(BUILD)/hw_gs_display.o: $(HW_GS)/display/hw_gs_display.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 
-$(BUILD)/$(TARGET).elf: $(BUILD) $(addprefix $(BUILD)/,$(CPPFILES:.cpp=.o)) $(addprefix $(BUILD)/,$(NXCPP:.cpp=.o)) $(RUNTIME_OBJS) $(COREGS_OBJS) $(EE_OBJS) $(VU1_OBJS)
+$(BUILD)/$(TARGET).elf: $(BUILD) $(addprefix $(BUILD)/,$(CPPFILES:.cpp=.o)) $(addprefix $(BUILD)/,$(NXCPP:.cpp=.o)) $(RUNTIME_OBJS) $(COREGS_OBJS) $(EE_OBJS) $(VU1_OBJS) $(VU0_OBJS)
 	$(CXX) $(LDFLAGS) -o "$@" \
 	  $(addprefix $(BUILD)/,$(CPPFILES:.cpp=.o)) \
 	  $(addprefix $(BUILD)/,$(NXCPP:.cpp=.o)) \
-	  $(RUNTIME_OBJS) $(COREGS_OBJS) $(EE_OBJS) $(VU1_OBJS) $(LIBS)
+	  $(RUNTIME_OBJS) $(COREGS_OBJS) $(EE_OBJS) $(VU1_OBJS) $(VU0_OBJS) $(LIBS) $(PGO_LDLIBS)

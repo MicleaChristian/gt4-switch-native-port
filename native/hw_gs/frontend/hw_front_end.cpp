@@ -441,6 +441,10 @@ void FrontEnd::StripRun(const StripVertex* vertices, size_t count) {
     }
 }
 
+extern "C" {
+extern void (*gt4_gs_native_marker_hook)(std::uint64_t data);  // hw_gs_registers.cpp
+}
+
 void FrontEnd::WriteRegister(uint8_t address, uint64_t data) {
     switch (address) {
         case reg::kPrim:
@@ -506,8 +510,12 @@ void FrontEnd::WriteRegister(uint8_t address, uint64_t data) {
             }
             return;
         }
-        case reg::kAdPacked:
         case reg::kNop:
+            // NX-2026-12-01-FO: a marker of the Switch port's native graphics layer (see RegisterFile::Write
+            // in hw_gs_registers.cpp); the hook is null everywhere else.
+            if (gt4_gs_native_marker_hook) gt4_gs_native_marker_hook(data);
+            return;
+        case reg::kAdPacked:
         case reg::kXyzf2:
         case reg::kXyz2:
         case reg::kXyzf3:

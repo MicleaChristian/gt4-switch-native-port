@@ -8,6 +8,20 @@
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
 #include "race_display.hpp"
+#if defined(__SWITCH__)
+#include "bench_run.hpp"
+#include "gt4_nx_build_id.hpp"
+extern int gt4_nx_bench_ended;  // main.cpp: quit the program after a bench replay
+extern "C" int gt4_pgl_native;  // NX-2026-12-01-FO: switch/source/pgl_native_nx.cpp
+namespace gt4::pgl_native {
+void start();
+void vblank(std::uint64_t frame);
+}
+namespace gt4::census {         // NX-2026-12-01-FM: switch/source/census_nx.cpp
+void enable(const char *dir, const char *build_id);
+void vblank(std::uint64_t vblank, std::uint64_t bench_first, bool trigger);
+}
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -43,6 +57,12 @@ extern int gt4_vu_native_27a8;    // NX-2026-11-28-EA: switch/source/coregs_nx.c
 extern int gt4_vu_native_top;     // NX-2026-11-28-EC: switch/source/coregs_nx.cpp
 extern int gt4_vu_native_clip;    // NX-2026-11-29-EI: switch/source/coregs_nx.cpp
 extern int gt4_vu_native_loops;   // NX-2026-11-29-ER: switch/source/coregs_nx.cpp
+extern int gt4_vu0_fast;          // NX-2026-11-29-ES: switch/source/coregs_nx.cpp
+extern int gt4_vu0_aot, gt4_vu0_verify_every;  // NX-2026-11-29-EU: switch/source/coregs_nx.cpp
+extern int gt4_vu0_native;        // NX-2026-11-29-EX: switch/source/coregs_nx.cpp
+extern int gt4_ring_zva;          // NX-2026-11-29-EY: switch/source/coregs_nx.cpp
+extern int gt4_ring_dedupe;       // NX-2026-12-01-FI: switch/source/coregs_nx.cpp
+extern int gt4_ring_byref;        // NX-2026-12-01-FL: switch/source/coregs_nx.cpp
 extern int gt4_upload_same;       // NX-2026-11-29-EK: native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_queue_spin_us;     // NX-2026-11-28-EE: switch/source/coregs_nx.cpp
 extern int gt4_log_async;         // NX-2026-11-28-EG: switch/source/perf_nx.cpp
@@ -55,6 +75,61 @@ extern int gt4_vertex_trace_full; // NX-2026-11-28-DY: native/hw_gs/frontend/hw_
 
 #if defined(__SWITCH__)
 #include <unistd.h>
+#include "vu0_macro_fast.hpp"  // NX-2026-11-29-EZ: self-test of the four-lane multiply
+#endif
+
+#if defined(__SWITCH__) && defined(GT4_PGO_GENERATE)
+// NX-2026-11-29-FA: training build of the profile-guided optimisation (switch/runtime.mk,
+// EE_PROFILE_FLAGS). The translated EE units count their edges; GCC lists their counters in the
+// section gt4_gcov_info (-fprofile-info-section) instead of writing them at exit itself, because
+// the file names it would use are the build PC's paths. At the end of the run every unit's counts
+// go to <app>/pgo/<object name>.gcda (ee_unit_00E4.gcda ...), the files the next build reads.
+extern "C" {
+#include <gcov.h>  // C declarations without extern "C" of their own
+}
+#include <cstdlib>
+#include <sys/stat.h>
+extern "C" const struct gcov_info *const __start_gt4_gcov_info[];
+extern "C" const struct gcov_info *const __stop_gt4_gcov_info[];
+namespace {
+struct PgoFile {
+  std::string dir;
+  std::FILE *file = nullptr;
+  unsigned long long bytes = 0;
+};
+void pgo_filename(const char *name, void *arg) {
+  auto *out = static_cast<PgoFile *>(arg);
+  const char *base = name;
+  for (const char *p = name; p && *p; ++p)
+    if (*p == '/' || *p == '\\') base = p + 1;
+  out->file = std::fopen((out->dir + "/" + base).c_str(), "wb");
+}
+void pgo_dump(const void *data, unsigned bytes, void *arg) {
+  auto *out = static_cast<PgoFile *>(arg);
+  if (out->file && std::fwrite(data, 1, bytes, out->file) == bytes) out->bytes += bytes;
+}
+void *pgo_allocate(unsigned bytes, void *) { return std::malloc(bytes); }
+void pgo_write(const std::string &app) {
+  const std::string dir = app + "/pgo";
+  mkdir(dir.c_str(), 0777);
+  unsigned files = 0, failed = 0;
+  unsigned long long bytes = 0;
+  for (const struct gcov_info *const *info = __start_gt4_gcov_info; info < __stop_gt4_gcov_info; ++info) {
+    PgoFile out;
+    out.dir = dir;
+    __gcov_info_to_gcda(*info, pgo_filename, pgo_dump, pgo_allocate, &out);
+    if (out.file) {
+      std::fclose(out.file);
+      ++files;
+      bytes += out.bytes;
+    } else {
+      ++failed;
+    }
+  }
+  std::fprintf(stderr, "[pgo] training build: %u profile files (%llu bytes) written to %s, %u failed\n", files, bytes,
+               dir.c_str(), failed);
+}
+}  // namespace
 #endif
 namespace {
 // NX-2026-11-27-CK: boot stage marker. Writes one line to stderr.log and asks the file system to
@@ -150,7 +225,13 @@ std::uint8_t stick_to_ps2(float v, bool invert) {
   return static_cast<std::uint8_t>((t * 0.5f + 0.5f) * 255.f + 0.5f);
 }
 
-void feed_guest_pad() {
+// NX bench: a fixed benchmark scene (native/bench_run.hpp). With an empty file `bench.rec` the run records
+// the pad per guest VBlank into bench.txt; with bench.txt and no bench.rec it replays that session, measures
+// the last 1,200 VBlanks and stops. g_bench_draws is the previous VBlank's GPU draw count (scene signature).
+gt4::bench::Run g_bench;
+std::uint64_t g_bench_draws = 0;
+
+void feed_guest_pad(std::uint64_t frame) {
   padUpdate(&g_boot_pad);
   const u64 down = padGetButtons(&g_boot_pad);
   std::uint16_t buttons = 0;
@@ -170,7 +251,6 @@ void feed_guest_pad() {
   if (down & HidNpadButton_A) buttons |= kBtnCircle;
   if (down & HidNpadButton_B) buttons |= kBtnCross;
   if (down & HidNpadButton_Y) buttons |= kBtnSquare;
-  ps2::set_pad_buttons(buttons);
 
   const HidAnalogStickState left = padGetStickPos(&g_boot_pad, 0);
   const HidAnalogStickState right = padGetStickPos(&g_boot_pad, 1);
@@ -178,10 +258,19 @@ void feed_guest_pad() {
   const float ly = static_cast<float>(-left.y) / 32767.f;
   const float rx = static_cast<float>(right.x) / 32767.f;
   const float ry = static_cast<float>(-right.y) / 32767.f;
-  ps2::set_pad_axis(0, stick_to_ps2(rx, false));
-  ps2::set_pad_axis(1, stick_to_ps2(ry, true));
-  ps2::set_pad_axis(2, stick_to_ps2(lx, false));
-  ps2::set_pad_axis(3, stick_to_ps2(ly, true));
+  // NX-2026-12-01-FD: the vertical axes were turned over twice (here, -y, and again by
+  // stick_to_ps2's invert), so pushing a stick up reached the game as down (owner: "up/down are
+  // flipped on left joystick"). libnx gives +y for up, the PS2 pad 0x00 for up and 0xFF for down:
+  // -y alone is that.
+  gt4::pad::PadState state;
+  state.buttons = buttons;
+  state.axes = {stick_to_ps2(rx, false), stick_to_ps2(ry, false), stick_to_ps2(lx, false), stick_to_ps2(ly, false)};
+  if (g_bench.mode() != gt4::bench::Mode::off) {
+    state = g_bench.vblank(frame, state, (down & HidNpadButton_Plus) != 0, armTicksToNs(armGetSystemTick()),
+                           g_bench_draws);
+  }
+  ps2::set_pad_buttons(state.buttons);
+  for (int axis = 0; axis < 4; ++axis) ps2::set_pad_axis(axis, state.axes[static_cast<std::size_t>(axis)]);
 }
 
 void switch_host_vblank() {
@@ -191,7 +280,20 @@ void switch_host_vblank() {
     return;
   }
   const std::uint64_t frame = ps2::frame_count();
-  feed_guest_pad();
+  feed_guest_pad(frame);
+  {
+    // NX-2026-12-01-FM: call census, only with `census.on`: over a bench replay's measured window, or 1,200
+    // VBlanks from the moment both sticks are pressed.
+    const u64 held = padGetButtons(&g_boot_pad);
+    gt4::census::vblank(frame, g_bench.window_first(), (held & HidNpadButton_StickL) && (held & HidNpadButton_StickR));
+  }
+  gt4::pgl_native::vblank(frame);  // NX-2026-12-01-FO: the order channel's counters
+  if (g_bench.finished()) {
+    gt4_nx_bench_ended = 1;
+    write_halt_log("bench end");
+    ps2::halt("bench end");
+    return;
+  }
 
   // Prefer progressive race index when the game exposes it (cuts 480i bob).
   static gt4::display::Force480pState force480p{};
@@ -227,6 +329,7 @@ void switch_host_vblank() {
   if (gt4_vu1_aot_snapshot) {
     gt4_vu1_aot_snapshot(&extras.vu1_aot_compiled, &extras.vu1_aot_interpreted, &extras.vu1_identity_rejects);
   }
+  g_bench_draws = extras.gpu_draws;
   gt4::perf::on_vblank(frame, ps2::vu1_interpreted_calls(), &extras);
 
   // NX-2026-11-27-BF: on-screen frame rate (top left, after the build ID), refreshed twice a
@@ -494,6 +597,149 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     gt4_vu_native_loops = 0;
     std::fprintf(stderr, "[gt4-switch] vunativeloops.off found: the small VU1 vertex loops run translated\n");
   }
+  // NX-2026-11-29-ES: VU0 macro operations of the EE code four lanes at once (native/vu0_macro_fast.hpp).
+  if (std::filesystem::exists(std::filesystem::path(app) / "vu0fast.off")) {
+    gt4_vu0_fast = 0;
+    std::fprintf(stderr, "[gt4-switch] vu0fast.off found: VU0 macro operations run lane by lane\n");
+  }
+  // NX-2026-11-29-EU: generated VU0 micro programs (VCALLMS), and their sampled check.
+  if (std::filesystem::exists(std::filesystem::path(app) / "vu0aot.off")) {
+    gt4_vu0_aot = 0;
+    std::fprintf(stderr, "[gt4-switch] vu0aot.off found: VU0 micro programs run in the interpreter\n");
+  }
+  if (std::filesystem::exists(std::filesystem::path(app) / "vu0verify.on")) {
+    gt4_vu0_verify_every = 64;
+    std::fprintf(stderr, "[gt4-switch] vu0verify.on found: every 64th generated VU0 call checked against the interpreter\n");
+  }
+  // NX-2026-11-29-EX: hand-written VU0 programs in place of the generated ones (vu0_native_programs.hpp).
+  if (std::filesystem::exists(std::filesystem::path(app) / "vu0native.off")) {
+    gt4_vu0_native = 0;
+    std::fprintf(stderr, "[gt4-switch] vu0native.off found: VU0 programs run as generated\n");
+  }
+  // NX-2026-12-01-FI: repeated payloads of the VU ring sent as replays (runtime gs/queue.cpp).
+  if (std::filesystem::exists(std::filesystem::path(app) / "ringdedupe.on")) {
+    gt4_ring_dedupe = 1;
+    std::fprintf(stderr, "[gt4-switch] ringdedupe.on found: repeated queue payloads always replayed\n");
+  } else if (std::filesystem::exists(std::filesystem::path(app) / "ringdedupe.off")) {
+    gt4_ring_dedupe = 0;
+    std::fprintf(stderr, "[gt4-switch] ringdedupe.off found: every queue payload sent in full\n");
+  } else if (std::filesystem::exists(std::filesystem::path(app) / "ringdedupe.ab")) {
+    gt4_ring_dedupe = 2;
+    std::fprintf(stderr, "[gt4-switch] ringdedupe.ab found: replays on and off in turns of 600 frames\n");
+  }
+  // NX-2026-12-01-FO: native graphics layer (pgl_native_nx.cpp, docs/switch/PGL-MAP.md).
+  if (std::filesystem::exists(std::filesystem::path(app) / "pglnative.off")) {
+    gt4_pgl_native = 0;
+    std::fprintf(stderr, "[gt4-switch] pglnative.off found: the native graphics layer is off\n");
+  }
+  gt4::pgl_native::start();
+  // NX-2026-12-01-FM: call census for the native renderer work (census_nx.cpp); measurement only.
+  if (std::filesystem::exists(std::filesystem::path(app) / "census.on")) {
+    gt4::census::enable(app.c_str(), kGt4NxBuildId);
+    std::fprintf(stderr, "[gt4-switch] census.on found: guest calls are counted for 1,200 VBlanks (bench window, or L3+R3)\n");
+  }
+  // NX-2026-12-01-FL: repeated payloads sent by reference (runtime gs/queue.cpp, "By reference").
+  if (std::filesystem::exists(std::filesystem::path(app) / "ringbyref.off")) {
+    gt4_ring_byref = 0;
+    std::fprintf(stderr, "[gt4-switch] ringbyref.off found: repeated queue payloads are hashed by the main thread\n");
+  }
+  // NX-2026-11-29-EY: queue payload copy with `dc zva` (runtime gs/queue.cpp); in turns by default.
+  // NX-2026-11-29-EZ: off by default since run EY (heaviest menu screen 49.5 fps with it, 51.4
+  // without); `ringzva.on` turns it on, `ringzva.ab` brings back the turns.
+  if (std::filesystem::exists(std::filesystem::path(app) / "ringzva.on")) {
+    gt4_ring_zva = 1;
+    std::fprintf(stderr, "[gt4-switch] ringzva.on found: queue copies always use dc zva\n");
+  } else if (std::filesystem::exists(std::filesystem::path(app) / "ringzva.ab")) {
+    gt4_ring_zva = 2;
+    std::fprintf(stderr, "[gt4-switch] ringzva.ab found: queue copies with and without dc zva in turns of 600 frames\n");
+  } else if (std::filesystem::exists(std::filesystem::path(app) / "ringzva.off")) {
+    gt4_ring_zva = 0;
+    std::fprintf(stderr, "[gt4-switch] ringzva.off found: queue copies are plain memcpy\n");
+  }
+  {
+    // NX-2026-11-29-EZ: the four-lane multiply (gt4::fp4v::mul, NEON widening multiplies) against
+    // the scalar R5900 multiply, 1,000,000 random lane pairs with every exponent, before the game
+    // starts. On a difference the VU0 macro operations go back to ps2::vu and the VU0 micro
+    // programs to the interpreter (both use the scalar arithmetic), and the log says so.
+    std::uint64_t x = 0x9E3779B97F4A7C15ull;
+    auto next = [&x]() -> std::uint32_t {
+      x ^= x << 13;
+      x ^= x >> 7;
+      x ^= x << 17;
+      return static_cast<std::uint32_t>(x >> 16);
+    };
+    unsigned long long differences = 0;
+    std::uint32_t first_a = 0, first_b = 0;
+    for (int n = 0; n < 250000; ++n) {
+      gt4::fp4v::U a, b;
+      for (int lane = 0; lane < 4; ++lane) {
+        a[lane] = next();
+        b[lane] = next();
+      }
+      const gt4::fp4v::U m = gt4::fp4v::mul(a, b);
+      for (int lane = 0; lane < 4; ++lane) {
+        if (m[lane] != ps2::fp::mul(a[lane], b[lane])) {
+          if (differences++ == 0) {
+            first_a = a[lane];
+            first_b = b[lane];
+          }
+        }
+      }
+    }
+    if (differences) {
+      gt4_vu0_fast = 0;
+      gt4_vu0_aot = 0;
+      std::fprintf(stderr, "[vu0-fast] self-test FAILED: %llu of 1000000 multiplies differ (first %08X * %08X); "
+                   "VU0 macro operations and micro programs fall back to the scalar arithmetic\n", differences, first_a, first_b);
+    } else {
+      std::fprintf(stderr, "[vu0-fast] self-test ok: 1000000 multiplies equal to ps2::fp::mul\n");
+    }
+  }
+  {
+    // NX-2026-12-01-FE: a measurement, nothing else. One million reads at random places of the
+    // guest RAM array (32 MiB in the program's own data, ps2::g_ram), each address taken from the
+    // value read before it so that the reads cannot overlap, and the same over a 32 MiB heap
+    // block aligned to 2 MiB. If the heap block is clearly faster, the guest RAM pays for small
+    // memory pages (address translation) and belongs in such a block; if both are alike, it does
+    // not. Run FC: the guest loads and stores of the translated code were 10.8% of the main thread.
+    const std::size_t bytes = std::size_t{32} << 20;
+    auto walk = [](const std::uint8_t *base, std::size_t span) -> double {
+      std::uint64_t x = 0x2545F4914F6CDD1Dull;
+      std::uint32_t sum = 0;
+      const std::uint64_t t0 = armGetSystemTick();
+      for (int n = 0; n < 1000000; ++n) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        std::uint32_t v;
+        std::memcpy(&v, base + ((x >> 11) % (span - 4u)), 4);
+        sum += v;
+        x += v;  // the next address waits for this read
+      }
+      const std::uint64_t t1 = armGetSystemTick();
+      volatile std::uint32_t keep = sum;
+      (void)keep;
+      return static_cast<double>(armTicksToNs(t1 - t0)) / 1.0e6;  // ms for a million = ns per read
+    };
+    // NX-2026-12-01-FF: only with the file `memprobe.on` (run FE: array 225.9 ns, heap block 180.2 ns
+    // per random read; the 45 ns are too little, at the menu's miss counts, to pay for reaching the
+    // guest RAM through a pointer).
+    auto *heap = std::filesystem::exists(std::filesystem::path(app) / "memprobe.on")
+                     ? static_cast<std::uint8_t *>(std::aligned_alloc(std::size_t{2} << 20, bytes))
+                     : nullptr;
+    if (heap) {
+      std::memset(heap, 0, bytes);
+      walk(ps2::g_ram, bytes);  // first pass over each: every page touched once
+      walk(heap, bytes);
+      const double array_ns = walk(ps2::g_ram, bytes), heap_ns = walk(heap, bytes);
+      const double array2_ns = walk(ps2::g_ram, bytes), heap2_ns = walk(heap, bytes);
+      std::fprintf(stderr, "[mem-probe] random reads over 32 MiB, ns per read: guest RAM array %.1f / %.1f, heap block aligned to 2 MiB %.1f / %.1f\n",
+                   array_ns, array2_ns, heap_ns, heap2_ns);
+      std::free(heap);
+    } else {
+      std::fprintf(stderr, "[mem-probe] not measured (needs memprobe.on and a free 32 MiB heap block)\n");
+    }
+  }
   // NX-2026-11-29-EK: identical re-uploads into GS memory are dropped (WritebackDk::upload_unchanged).
   if (std::filesystem::exists(std::filesystem::path(app) / "upsame.off")) {
     gt4_upload_same = 0;
@@ -544,6 +790,11 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
   ps2::g_options.memcard_path = memcard;
   ps2::g_options.max_frames = max_frames;
 #if defined(__SWITCH__)
+  {
+    std::string bench_message;
+    g_bench.start(app, ps2::g_options.memcard_path, bench_message);
+    std::fprintf(stderr, "[gt4-switch] %s\n", bench_message.c_str());
+  }
   boot_stage("padInitializeDefault"); // NX-2026-11-27-CN
   padInitializeDefault(&g_boot_pad);
   boot_stage("pad done");
@@ -608,6 +859,14 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
                 static_cast<unsigned long long>(ps2::frame_count()), ps2::halted() ? 1 : 0,
                 gt4::switch_app::coregs_active() ? 1 : 0);
   write_halt_log(why);
+  gt4::perf::prof_final_dump();  // NX-2026-11-29-EW: the last window of the profile
+  {
+    const std::string bench_line = g_bench.finish(kGt4NxBuildId);
+    if (!bench_line.empty()) std::fprintf(stderr, "[gt4-switch] %s\n", bench_line.c_str());
+  }
+#if defined(GT4_PGO_GENERATE)
+  pgo_write(app);  // NX-2026-11-29-FA: the edge counts of the training build
+#endif
   gt4::perf::close_log();
   std::fflush(stderr);
   gt4::switch_app::coregs_stop();

@@ -12,6 +12,11 @@
 #endif
 
 extern "C" {
+extern int gt4_ring_zva, gt4_ring_zva_now;  // NX-2026-11-29-EY: switch/source/coregs_nx.cpp
+extern int gt4_ring_dedupe, gt4_ring_dedupe_now;  // NX-2026-12-01-FI: switch/source/coregs_nx.cpp
+extern unsigned long long gt4_ring_dedupe_bytes[4];
+extern int gt4_ring_byref;  // NX-2026-12-01-FL: switch/source/coregs_nx.cpp
+extern unsigned long long gt4_ring_byref_stats[3];
 // Defined in the runtime's cdvd.cpp (NX-2026-11-27-AZ).
 extern unsigned long long gt4_disc_read_ns;
 extern unsigned long long gt4_disc_read_bytes;
@@ -76,7 +81,14 @@ thread_local int t_depth = 0;
 thread_local std::uint64_t t_segment_start = 0;
 
 // NX-2026-11-27-BA: atomic, the GS thread adds to its slots while the main thread reads them.
-std::atomic<std::uint64_t> g_slots[kSlotCount];
+// NX-2026-11-29-EW: one cache line per slot, and scope_begin / scope_end add with relaxed order.
+// The slots of the main, GS and VU threads shared two lines, and every add was a full-barrier
+// read-modify-write: run EU, GT mode menu, 1.3% of the main thread in that add (plus 1.9% in
+// scope_begin / scope_end). The totals are only read for the perf log, so no order is needed.
+struct alignas(64) SlotCounter : std::atomic<std::uint64_t> {
+  using std::atomic<std::uint64_t>::operator=;
+};
+SlotCounter g_slots[kSlotCount];
 std::atomic<std::uint64_t> g_gs_busy{0};
 // NX-2026-11-29-EK: g_gs_busy is now the running total (only the GS thread writes it, with a plain
 // store); the report takes the difference to the total it saw last. The atomic add on every GS
@@ -416,7 +428,8 @@ void write_summary() {
 
 void scope_begin(int slot) {
   const std::uint64_t now = now_ticks();
-  if (t_depth > 0 && t_depth <= kMaxDepth) g_slots[t_stack[t_depth - 1]] += now - t_segment_start;
+  if (t_depth > 0 && t_depth <= kMaxDepth)
+    g_slots[t_stack[t_depth - 1]].fetch_add(now - t_segment_start, std::memory_order_relaxed);  // NX-2026-11-29-EW
   if (t_depth < kMaxDepth) t_stack[t_depth] = slot;
   ++t_depth;
   t_segment_start = now;
@@ -426,7 +439,8 @@ void scope_end() {
   const std::uint64_t now = now_ticks();
   if (t_depth <= 0) return;
   --t_depth;
-  if (t_depth < kMaxDepth) g_slots[t_stack[t_depth]] += now - t_segment_start;
+  if (t_depth < kMaxDepth)
+    g_slots[t_stack[t_depth]].fetch_add(now - t_segment_start, std::memory_order_relaxed);  // NX-2026-11-29-EW
   t_segment_start = now;
 }
 
@@ -487,6 +501,50 @@ std::atomic<unsigned long long> g_prof_frame{0}; // NX-2026-11-27-BZ: guest fram
 }
 void on_vblank(std::uint64_t guest_frame, std::uint64_t vu1_interpreted_calls, const FrameExtras *extras) {
   g_prof_frame.store(guest_frame, std::memory_order_relaxed);
+  {
+    // NX-2026-11-29-EY: see gt4_ring_zva in coregs_nx.cpp. The line names the first guest frame
+    // of each turn; perf windows (60 frames) fall wholly inside one turn.
+    const int want = gt4_ring_zva == 2 ? static_cast<int>((guest_frame / 600u) & 1u) : (gt4_ring_zva ? 1 : 0);
+    if (want != __atomic_load_n(&gt4_ring_zva_now, __ATOMIC_RELAXED)) {
+      __atomic_store_n(&gt4_ring_zva_now, want, __ATOMIC_RELAXED);
+      std::fprintf(stderr, "[ring-zva] f=%llu on=%d\n", static_cast<unsigned long long>(guest_frame), want);
+    }
+  }
+  {
+    // NX-2026-12-01-FI: see gt4_ring_dedupe in coregs_nx.cpp. One line per 600 guest frames with
+    // the state of the turn that ends and what the VU ring did in it (MiB per frame). The
+    // counters are the main thread's own (this is the main thread).
+    static std::uint64_t turn = ~0ull;
+    static unsigned long long seen[4] = {0, 0, 0, 0};
+    const std::uint64_t this_turn = guest_frame / 600u;
+    if (this_turn != turn) {
+      const int was = __atomic_load_n(&gt4_ring_dedupe_now, __ATOMIC_RELAXED);
+      if (turn != ~0ull) {
+        double mib[4];
+        for (int k = 0; k < 4; ++k) {
+          mib[k] = static_cast<double>(gt4_ring_dedupe_bytes[k] - seen[k]) / 1048576.0 / 600.0;
+          seen[k] = gt4_ring_dedupe_bytes[k];
+        }
+        std::fprintf(stderr, "[ring-dedupe] f=%llu was_on=%d MiB/frame: replayed=%.3f stored=%.3f hashed_plain=%.3f unhashed=%.3f\n",
+                     static_cast<unsigned long long>(guest_frame), was, mib[0], mib[1], mib[2], mib[3]);
+        // NX-2026-12-01-FL: by reference (runtime gs/queue.cpp). `changed` counts references whose source no
+        // longer held the bytes it was sent with: each is one send that may have shown newer data.
+        static unsigned long long ref_seen[3] = {0, 0, 0};
+        unsigned long long ref_delta[3];
+        for (int k = 0; k < 3; ++k) {
+          const unsigned long long now_k = __atomic_load_n(&gt4_ring_byref_stats[k], __ATOMIC_RELAXED);
+          ref_delta[k] = now_k - ref_seen[k];
+          ref_seen[k] = now_k;
+        }
+        std::fprintf(stderr, "[ring-byref] f=%llu on=%d MiB/frame=%.3f equal=%llu changed=%llu\n",
+                     static_cast<unsigned long long>(guest_frame), gt4_ring_byref,
+                     static_cast<double>(ref_delta[0]) / 1048576.0 / 600.0, ref_delta[1], ref_delta[2]);
+      }
+      turn = this_turn;
+      const int want = gt4_ring_dedupe == 2 ? static_cast<int>(this_turn & 1u) : (gt4_ring_dedupe ? 1 : 0);
+      __atomic_store_n(&gt4_ring_dedupe_now, want, __ATOMIC_RELAXED);
+    }
+  }
   if (!g_log) return;
   const std::uint64_t now = now_ticks();
 
@@ -646,6 +704,8 @@ std::atomic<unsigned> g_prof_count{0};
 Thread g_prof_thread;
 bool g_prof_started = false;
 unsigned g_prof_dumps = 0;
+// NX-2026-11-29-EW: 1 = prof_final_dump asks for a dump of the open window, 2 = written.
+std::atomic<int> g_prof_final{0};
 // NX-2026-11-27-CA: start of the program's code in memory. `__start__` read as 0 in this build
 // (run BZ: every sample counted as outside), so the base is asked from the kernel: the start of
 // the memory region that holds this file's code, which is the first region of the program.
@@ -744,14 +804,25 @@ void prof_thread_main(void *) {
       else ++t.outside;
     }
     const std::uint64_t now = armGetSystemTick();
-    if (armTicksToNs(now - last_dump) >= kProfDumpNs) {
+    const bool final_dump = g_prof_final.load(std::memory_order_acquire) == 1;  // NX-2026-11-29-EW
+    if (final_dump || armTicksToNs(now - last_dump) >= kProfDumpNs) {
       prof_dump();
       last_dump = armGetSystemTick();
+      if (final_dump) g_prof_final.store(2, std::memory_order_release);
     }
   }
 }
 
 } // namespace
+
+void prof_final_dump() {
+  // NX-2026-11-29-EW: see perf_nx.hpp. The dump is written by the sampler thread, the only one
+  // that touches the counts.
+  if (!g_prof_started) return;
+  g_prof_final.store(1, std::memory_order_release);
+  for (int waited_ms = 0; waited_ms < 500 && g_prof_final.load(std::memory_order_acquire) != 2; waited_ms += 2)
+    svcSleepThread(2'000'000);
+}
 
 void prof_register(const char *name) {
   const unsigned i = g_prof_count.load(std::memory_order_relaxed);

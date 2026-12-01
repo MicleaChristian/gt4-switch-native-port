@@ -102,6 +102,10 @@ struct MovieGpu {
 MovieGpu g;
 } // namespace gt4_movie_gpu_ns
 
+namespace gt4_guest_img {  // NX-2026-12-01-FP, defined after the movie path
+void ordinary_upload(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h);
+}
+
 extern "C" {
 int gt4_movie_gpu = 1; // read by the main thread; cleared by the GS thread on a mismatch
 extern int gt4_gs_movie_data;
@@ -189,6 +193,7 @@ int gt4_movie_gpu_commit(int flagged, unsigned dbp, unsigned dbw, unsigned psm, 
     sh.pixels += static_cast<std::uint64_t>(w) * h;
   }
   using MG = gt4_movie_gpu_ns::MovieGpu;
+  if (!flagged) gt4_guest_img::ordinary_upload(dbp, dbw, psm, x, y, w, h);  // NX-2026-12-01-FP
   if (!flagged) {
     if (m.active && dbp == m.dbp) {
       // NX-2026-11-27-CW: an ordinary upload into the movie's area (run CV: the game puts another
@@ -267,6 +272,181 @@ int gt4_movie_gpu_commit(int flagged, unsigned dbp, unsigned dbw, unsigned psm, 
   return 1;
 }
 } // extern "C"
+
+// NX-2026-12-01-FP: guest images. Slice N3 of the native graphics layer (docs/switch/PGL-MAP.md).
+//
+// The GT mode menus show small animated pictures (128x128, the UI's MStream class). The game sends each one every
+// frame as 64 uploads of 16x16 pixels (its function 0x001FE5B0 calling the uploader 0x004A4F48): 13 pictures on the
+// heaviest screen, 832 uploads a frame. The native layer replaces each of those uploads by a command (see
+// switch/source/pgl_native_nx.cpp): "tile (x, y) of the area at dbp now shows the 1024 bytes at this guest address".
+// No GIF packet and no pixels are sent and GS memory is not written.
+//   - gt4_guest_image_tile records the command (GS thread, in display-list order);
+//   - an ordinary upload that reaches the same GS memory removes the area (ordinary_upload), so a texture the
+//     game puts there the usual way is read from GS memory as before;
+//   - draw_batch, for a 128x128 32-bit texture at an area's address, builds the texture from guest memory
+//     (guest_fill_texture) and keys it by a hash of those bytes, taken once after new tiles arrived.
+// The pixels are read later than the game sent them: the same condition the movie path above accepts.
+namespace gt4_guest_img {
+constexpr unsigned kTiles = 8;        // 128 / 16
+constexpr unsigned kAreaBlocks = 256; // a 128x128 32-bit picture: 8 pages of 32 blocks
+// NX-2026-12-01-FQ (slice N2): an area is either a 128x128 picture in 16x16 tiles (kind 0, slice N3) or one whole
+// image of a texture set (kind 1): `w` x `h` pixels of format `psm` in rows at guest address `whole`, as the game
+// would have uploaded them to (0, 0) of the buffer at dbp. Kind 1 is taken for 8-bit and (NX-2026-12-01-FS) 4-bit images; their colours
+// come from the GS palette, whose upload stays as it was.
+struct Area {
+  unsigned dbp = 0, dbw = 0;
+  unsigned kind = 0, psm = 0, w = 0, h = 0, whole = 0;
+  // NX-2026-12-01-FR: the GS memory blocks the picture holds, sorted. Run FQ compared whole page rows: the game
+  // keeps an 8-bit image's palette in the blocks its last page row leaves free, so the palette's upload removed
+  // every image before it was drawn.
+  std::vector<std::uint32_t> blocks;
+  std::uint32_t src[kTiles * kTiles] = {};  // guest address of each tile's 1024 bytes, 0 = none
+  bool fresh = false;                       // tiles arrived since the hash was taken
+  std::uint64_t hash = 0;
+};
+std::vector<Area> g_areas;
+// tiles, areas made, hashes, fills, areas removed by uploads, binds, whole images, binds refused (format or size)
+unsigned long long g_stats[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+Area *find(unsigned dbp) {
+  for (auto &a : g_areas)
+    if (a.dbp == dbp) return &a;
+  return nullptr;
+}
+
+// Blocks an upload can touch, a little more rather than less: whole page rows of its buffer.
+void upload_range(unsigned dbp, unsigned dbw, unsigned psm, unsigned y, unsigned h, unsigned &first, unsigned &end) {
+  unsigned page_h = 32, pages_per_row = dbw ? dbw : 1u;
+  switch (psm) {
+    case 0x02: case 0x0A: case 0x32: case 0x3A: page_h = 64; break;
+    case 0x13: case 0x1B: page_h = 64; pages_per_row = (pages_per_row + 1u) / 2u; break;
+    case 0x14: case 0x24: case 0x2C: page_h = 128; pages_per_row = (pages_per_row + 1u) / 2u; break;
+    default: break;
+  }
+  if (pages_per_row == 0) pages_per_row = 1;
+  first = dbp + (y / page_h) * pages_per_row * 32u;
+  end = dbp + ((y + (h ? h : 1u) + page_h - 1u) / page_h) * pages_per_row * 32u;
+}
+
+// buffer_blocks_of_rect, defined further down in this file (set there): the exact blocks of a rectangle.
+bool (*g_blocks_of_rect)(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
+                         std::vector<std::uint32_t> &out, std::size_t max_blocks) = nullptr;
+
+// The blocks a rectangle of a buffer holds, sorted; for a format or shape the exact function does not handle,
+// whole page rows (more rather than less).
+void blocks_of(unsigned psm, unsigned dbp, unsigned dbw, unsigned x, unsigned y, unsigned w, unsigned h,
+               std::vector<std::uint32_t> &out) {
+  if (!(g_blocks_of_rect && g_blocks_of_rect(psm, dbp, dbw, x, y, w, h, out, 16384u))) {
+    unsigned first = 0, end = 0;
+    upload_range(dbp, dbw, psm, y, h, first, end);
+    out.clear();
+    for (unsigned b = first; b < end && b < 16384u; ++b) out.push_back(b);
+  }
+  std::sort(out.begin(), out.end());
+}
+
+bool shares(const Area &a, const std::vector<std::uint32_t> &sorted) {
+  std::size_t i = 0, k = 0;
+  while (i < a.blocks.size() && k < sorted.size()) {
+    if (a.blocks[i] == sorted[k]) return true;
+    if (a.blocks[i] < sorted[k]) ++i;
+    else ++k;
+  }
+  return false;
+}
+
+void ordinary_upload(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h) {
+  if (g_areas.empty()) return;
+  static std::vector<std::uint32_t> touched;
+  blocks_of(psm, dbp, dbw, x, y, w, h, touched);
+  for (std::size_t i = 0; i < g_areas.size();) {
+    if (shares(g_areas[i], touched)) {
+      static unsigned said = 0;
+      if (said++ < 12u)
+        std::fprintf(stderr,
+                     "[guest-img] area dbp=%05x kind=%u psm=%02x %ux%u given up: upload dbp=%05x dbw=%u psm=%02x %ux%u at %u,%u\n",
+                     g_areas[i].dbp, g_areas[i].kind, g_areas[i].psm, g_areas[i].w, g_areas[i].h, dbp, dbw, psm, w, h, x, y);
+      g_areas[i] = g_areas.back();
+      g_areas.pop_back();
+      ++g_stats[4];
+    } else {
+      ++i;
+    }
+  }
+}
+} // namespace gt4_guest_img
+
+namespace gt4_guest_img {
+// The area at dbp of the given kind, made new when there is none; every other area that holds one of `blocks` is
+// gone: the game gave that memory to this picture.
+Area *claim(unsigned dbp, const std::vector<std::uint32_t> &blocks, unsigned kind) {
+  Area *found = nullptr;
+  for (std::size_t i = 0; i < g_areas.size();) {
+    Area &o = g_areas[i];
+    if (o.dbp == dbp && o.kind == kind) {
+      found = &o;
+      ++i;
+    } else if (shares(o, blocks)) {
+      const bool moved_found = found == &g_areas.back();
+      o = g_areas.back();
+      g_areas.pop_back();
+      if (moved_found) found = &o;
+    } else {
+      ++i;
+    }
+  }
+  if (found) {
+    found->blocks = blocks;
+    return found;
+  }
+  if (g_areas.size() >= 64u) g_areas.erase(g_areas.begin());
+  g_areas.push_back(Area{});
+  Area *a = &g_areas.back();
+  a->dbp = dbp;
+  a->kind = kind;
+  a->blocks = blocks;
+  ++g_stats[1];
+  return a;
+}
+} // namespace gt4_guest_img
+
+extern "C" {
+// GS thread, from the native layer's marker handler.
+void gt4_guest_image_tile(unsigned dbp, unsigned dbw, unsigned x, unsigned y, unsigned source) {
+  using namespace gt4_guest_img;
+  if (x >= kTiles * 16u || y >= kTiles * 16u || (x | y) % 16u != 0u) return;
+  Area *a = find(dbp);
+  if (!a || a->kind != 0u) {
+    static std::vector<std::uint32_t> tile_blocks;  // a 128x128 32-bit picture fills 8 whole pages
+    tile_blocks.clear();
+    for (unsigned b = 0; b < kAreaBlocks; ++b) tile_blocks.push_back(dbp + b);
+    a = claim(dbp, tile_blocks, 0u);
+  }
+  a->dbw = dbw;
+  a->src[(y / 16u) * kTiles + x / 16u] = source;
+  a->fresh = true;
+  ++g_stats[0];
+}
+// NX-2026-12-01-FQ: one whole image of a texture set (see Area). GS thread, in display-list order.
+void gt4_guest_image_whole(unsigned dbp, unsigned dbw, unsigned psm, unsigned width, unsigned height, unsigned source) {
+  using namespace gt4_guest_img;
+  if (width == 0u || height == 0u || width > 1024u || height > 1024u) return;
+  static std::vector<std::uint32_t> image_blocks;
+  blocks_of(psm, dbp, dbw, 0u, 0u, width, height, image_blocks);
+  Area *a = claim(dbp, image_blocks, 1u);
+  if (a->dbw != dbw || a->psm != psm || a->w != width || a->h != height || a->whole != source) a->hash = 0;
+  a->dbw = dbw;
+  a->psm = psm;
+  a->w = width;
+  a->h = height;
+  a->whole = source;
+  a->fresh = true;
+  ++g_stats[6];
+}
+void gt4_guest_image_stats(unsigned long long out[8]) {
+  for (int i = 0; i < 8; ++i) out[i] = gt4_guest_img::g_stats[i];
+}
+}
 
 namespace {
 [[maybe_unused]] const int g_movie_gpu_registered = (gt4_gs_movie_commit_hook = gt4_movie_gpu_commit, 0);
@@ -940,6 +1120,108 @@ bool movie_fill_texture(memory::LocalMemory &local, std::vector<std::uint32_t> &
   return true;
 }
 
+// NX-2026-12-01-FP: a guest image's texture (see gt4_guest_img above), tile by tile from the game's memory; a
+// tile without a source stays 0. A CT24 texture gets its alpha from TEXA as a decode would give it.
+bool guest_fill_texture(const gt4_guest_img::Area &area, const clut::ClutUnit &clut, uint64_t tex0,
+                        std::vector<std::uint32_t> &out, uint32_t tw, uint32_t th, uint32_t psm_code, uint64_t texa) {
+  using namespace gt4_guest_img;
+  ProfScope prof_decode(g_prof.decode);
+  out.assign(static_cast<std::size_t>(tw) * th, 0u);
+  const unsigned char *ram = gt4_guest_ram();
+  const unsigned ram_bytes = gt4_guest_ram_bytes();
+  if (area.kind == 1u) {
+    // NX-2026-12-01-FQ: an 8-bit image, one byte a pixel in rows, coloured through the palette TEX0 names (the
+    // palette unit's decode, as decode_texture uses it). The pixel right of and below the image repeats the
+    // edge, so a filtered read at the border does not blend with nothing.
+    if (static_cast<std::uint64_t>(area.whole) + static_cast<std::uint64_t>(area.w) * area.h > ram_bytes) return false;
+    const auto pal = clut.Decode(psm_code, hwgs::tex0::Cpsm(tex0), hwgs::tex0::Csa(tex0), texa);
+    const unsigned char *from = ram + area.whole;
+    const uint32_t cols = std::min<uint32_t>(area.w, tw), rows = std::min<uint32_t>(area.h, th);
+    for (uint32_t y = 0; y < rows; ++y) {
+      std::uint32_t *dst = out.data() + static_cast<std::size_t>(y) * tw;
+      if (area.psm == 0x14u) {
+        // NX-2026-12-01-FS: a 4-bit image, two pixels a byte, the left one in the low half.
+        const unsigned char *line = from + static_cast<std::size_t>(y) * (area.w / 2u);
+        for (uint32_t x = 0; x < cols; ++x) {
+          const uint32_t index = (line[x >> 1] >> ((x & 1u) * 4u)) & 0xFu;
+          dst[x] = index < pal.count ? pal.entries[index] : 0u;
+        }
+      } else {
+        const unsigned char *line = from + static_cast<std::size_t>(y) * area.w;
+        for (uint32_t x = 0; x < cols; ++x) dst[x] = line[x] < pal.count ? pal.entries[line[x]] : 0u;
+      }
+      if (cols < tw && cols > 0u) dst[cols] = dst[cols - 1u];
+    }
+    if (rows < th && rows > 0u)
+      std::memcpy(out.data() + static_cast<std::size_t>(rows) * tw, out.data() + static_cast<std::size_t>(rows - 1u) * tw,
+                  static_cast<std::size_t>(tw) * 4u);
+    ++g_stats[3];
+    return true;
+  }
+  for (unsigned ty = 0; ty < kTiles && (ty + 1u) * 16u <= th; ++ty) {
+    for (unsigned tx = 0; tx < kTiles && (tx + 1u) * 16u <= tw; ++tx) {
+      const std::uint32_t address = area.src[ty * kTiles + tx];
+      if (address == 0u || static_cast<std::uint64_t>(address) + 1024u > ram_bytes) continue;
+      std::uint32_t *dst = out.data() + static_cast<std::size_t>(ty) * 16u * tw + tx * 16u;
+      for (unsigned row = 0; row < 16u; ++row) std::memcpy(dst + static_cast<std::size_t>(row) * tw, ram + address + row * 64u, 64);
+    }
+  }
+  if (psm_code == hwgs::psm::kCt24) {
+    for (auto &p : out) {
+      const uint32_t rgb = p & 0x00FFFFFFu;
+      p = rgb | (texa_alpha(rgb, false, texa) << 24);
+    }
+  }
+  ++g_stats[3];
+  return true;
+}
+
+// The content key of a guest image: a hash of its tiles' bytes, taken again only after new tiles arrived.
+std::uint64_t guest_image_hash(gt4_guest_img::Area &area) {
+  using namespace gt4_guest_img;
+  if (!area.fresh) return area.hash;
+  const unsigned char *ram = gt4_guest_ram();
+  const unsigned ram_bytes = gt4_guest_ram_bytes();
+  std::uint64_t h = 0x9E3779B97F4A7C15ull;
+  if (area.kind == 1u) {
+    // NX-2026-12-01-FQ: the image's bytes, eight at a time; size and format are part of the key.
+    const std::uint64_t bytes = static_cast<std::uint64_t>(area.w) * area.h / (area.psm == 0x14u ? 2u : 1u);
+    h ^= (static_cast<std::uint64_t>(area.w) << 40) | (static_cast<std::uint64_t>(area.h) << 20) | area.psm;
+    if (static_cast<std::uint64_t>(area.whole) + bytes <= ram_bytes) {
+      const unsigned char *from = ram + area.whole;
+      std::uint64_t k = 0;
+      for (; k + 8u <= bytes; k += 8u) {
+        std::uint64_t word;
+        std::memcpy(&word, from + k, 8);
+        h = (h ^ word) * 0xC2B2AE3D27D4EB4Full;
+        h ^= h >> 29;
+      }
+      for (; k < bytes; ++k) h = (h ^ from[k]) * 0xC2B2AE3D27D4EB4Full;
+    }
+    area.hash = h;
+    area.fresh = false;
+    ++g_stats[2];
+    return h;
+  }
+  for (unsigned i = 0; i < kTiles * kTiles; ++i) {
+    const std::uint32_t address = area.src[i];
+    if (address == 0u || static_cast<std::uint64_t>(address) + 1024u > ram_bytes) {
+      h = (h ^ 0x1234567u) * 0xC2B2AE3D27D4EB4Full;
+      continue;
+    }
+    for (unsigned k = 0; k < 1024u; k += 8u) {
+      std::uint64_t word;
+      std::memcpy(&word, ram + address + k, 8);
+      h = (h ^ word) * 0xC2B2AE3D27D4EB4Full;
+      h ^= h >> 29;
+    }
+  }
+  area.hash = h;
+  area.fresh = false;
+  ++g_stats[2];
+  return h;
+}
+
 struct VertexSetup {
   bool tme = false, fst = false, flat = false;
   float tex_w = 1.f, tex_h = 1.f;
@@ -1141,8 +1423,14 @@ struct TexClass {
 // 512 KiB class re-used in every frame (1200 to 1320 per 60 frames, none in the other large
 // classes), each one a 512x256 texture decoded and uploaded again: 10 MiB of texture upload per
 // frame and 10 to 15 fps. 8 -> 40 slots of that class: 3 / 6 / 40 / 64 / 160 / 768, 76 MiB.
+// NX-2026-11-29-ET: P1 (GT mode menu). Run ES, GT mode menu at 18 to 27 fps: the GS thread decoded
+// and uploaded about 20 textures of the 1 MiB class (512x512) in every frame (1052 to 1373 per 60
+// frames, the same count re-used slots of that class; 1.7 ms of decoding each, 17 MiB of upload per
+// frame) and waited for the GPU about 3 times a frame for a free slot: the menu draws more 512x512
+// textures per frame than the 6 slots held, so the least recently used one was always the next one
+// needed. 6 -> 40 slots of that class: 3 / 40 / 40 / 64 / 160 / 768, 110 MiB.
 constexpr TexClass kTexClasses[] = {{1024u * 1024u * 4u, 3},
-                                    {512u * 512u * 4u, 6},
+                                    {512u * 512u * 4u, 40},
                                     {512u * 256u * 4u, 40},
                                     {256u * 256u * 4u, 64},
                                     {128u * 128u * 4u, 160},
@@ -1389,6 +1677,9 @@ bool buffer_blocks_of_rect(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0
   }
   return !out.empty();
 }
+
+// NX-2026-12-01-FR: the guest image code above this function compares areas and uploads by these blocks.
+[[maybe_unused]] const int g_guest_img_blocks_registered = (gt4_guest_img::g_blocks_of_rect = buffer_blocks_of_rect, 0);
 
 // NX-2026-11-27-DH: the regions of target `c` that the upload being announced (gt4_gs_write_info,
 // hook range [block, block + blocks)) replaces. Returns false when the upload is of a kind not
@@ -2526,7 +2817,7 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.colour_active = 0;
   std::fprintf(stderr, "[hw-dk] init: colour×%d and depth surfaces created\n", kColourSlots);
   // NX-2026-11-27-AR: says which build wrote a log (run AQ's log could not be told from AP's).
-  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-11-29-ER)\n");
+  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-FS)\n");
   for (auto &d : s.depth_slots) d.is_depth = true;
 
   const uint32_t tex_bytes = tex_class_mem(kTexClassCount) + 0x1000u; // last page: the white texel
@@ -4814,8 +5105,34 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
         }
       }
     }
-    bool meta_stale = !movie_hit && ameta.src_hash == 0;
-    if (!movie_hit && !meta_stale && tex_written_since(s, ctx.tex0, ameta.clock)) {
+    // NX-2026-12-01-FP: a 128x128 32-bit texture at a guest image's address is that picture, read from the
+    // game's memory (see gt4_guest_img). Keyed by a hash of its bytes.
+    gt4_guest_img::Area *guest_area = nullptr;
+    if (!movie_hit && !gt4_guest_img::g_areas.empty()) {
+      const uint32_t gpsm = hwgs::tex0::Psm(ctx.tex0);
+      gt4_guest_img::Area *at = gt4_guest_img::find(static_cast<unsigned>(hwgs::tex0::Tbp0(ctx.tex0)));
+      if (at) {
+        // Tiles: a 128x128 32-bit texture. NX-2026-12-01-FQ, a whole image: the image's own format and buffer
+        // width, in a texture at least as large as the image.
+        const bool fits = at->kind == 0u
+                              ? (gpsm == hwgs::psm::kCt32 || gpsm == hwgs::psm::kCt24) && hwgs::tex0::Tw(ctx.tex0) == 7u &&
+                                    hwgs::tex0::Th(ctx.tex0) == 7u
+                              : gpsm == at->psm && hwgs::tex0::Tbw(ctx.tex0) == at->dbw &&
+                                    (1u << hwgs::tex0::Tw(ctx.tex0)) >= at->w && (1u << hwgs::tex0::Th(ctx.tex0)) >= at->h;
+        if (fits) {
+          guest_area = at;
+          ameta.src_hash = (0x47494D4700000000ull ^ (guest_image_hash(*guest_area) << 1)) | 1ull;
+          ameta.stale = false;
+          ameta.clock = s.write_clock;
+          ++gt4_guest_img::g_stats[5];
+        } else {
+          ++gt4_guest_img::g_stats[7];
+        }
+      }
+    }
+    const bool native_hit = movie_hit || guest_area != nullptr;
+    bool meta_stale = !native_hit && ameta.src_hash == 0;
+    if (!native_hit && !meta_stale && tex_written_since(s, ctx.tex0, ameta.clock)) {
       meta_stale = true;
       ++stats_.tex_targeted_drops;
     }
@@ -4860,6 +5177,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
       // do not soft-draw 1×1 white on TME reject — count Reject::Texture and skip the batch.
       // NX-2026-11-27-CT: the movie picture comes from the decoder, not from GS memory.
       const bool decoded_ok = movie_hit ? movie_fill_texture(local, decoded, tw, th, hwgs::tex0::Psm(ctx.tex0), batch.state.env.texa)
+                              : guest_area ? guest_fill_texture(*guest_area, clut, ctx.tex0, decoded, tw, th, hwgs::tex0::Psm(ctx.tex0), batch.state.env.texa)
                                         : decode_texture(batch, local, clut, decoded, tw, th);
       if (!decoded_ok || tw == 0 || th == 0 || tw > 1024 ||
           th > 1024) {
@@ -4956,6 +5274,16 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
         // NX-2026-11-27-BB: which large texture is decoded again every frame (run BA: one slot of
         // the 4 MiB class re-used per frame in the race).
         static unsigned big_logged = 0;
+        // NX-2026-11-29-ET: the 1 MiB class too (GT mode menu), with its own count of 12 lines.
+        static unsigned mid_logged = 0;
+        if (cls == 1 && mid_logged < 12u) {
+          ++mid_logged;
+          std::fprintf(stderr, "[hw-dk] 1M tex evicted #%u: tbp=%05x tbw=%u psm=%02x %ux%u cpsm=%u | frame base=%05x psm=%02x | prim=%u nv=%u\n",
+                       mid_logged, static_cast<unsigned>(hwgs::tex0::Tbp0(ctx.tex0)), static_cast<unsigned>(hwgs::tex0::Tbw(ctx.tex0)),
+                       static_cast<unsigned>(hwgs::tex0::Psm(ctx.tex0)), tw, th, static_cast<unsigned>(hwgs::tex0::Cpsm(ctx.tex0)),
+                       static_cast<unsigned>(frame_view.basePointer), frame_psm_code, static_cast<unsigned>(prim & 7u),
+                       static_cast<unsigned>(batch.vertices.size()));
+        }
         if (cls == 0 && big_logged < 12u) {
           ++big_logged;
           std::fprintf(stderr,

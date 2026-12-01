@@ -85,7 +85,11 @@ if(GT4_PERF_RUNTIME_SOURCE)
         message(FATAL_ERROR "Performance adapter/shaders must use a qualified 143 or 152 path")
     endif()
 endif()
-set(VULKAN_HEADERS "${GT4_ASSETS_ROOT}/private/tooling/pcsx2-slice101-source/3rdparty/vulkan/include")
+# P1 step 0 (PC map build, 2026-11-29): GT4_VULKAN_HEADERS may name another copy of the Khronos headers (for example the
+# Vulkan SDK's Include folder) on a machine without the private tooling tree. The default path is unchanged.
+set(GT4_VULKAN_HEADERS "${GT4_ASSETS_ROOT}/private/tooling/pcsx2-slice101-source/3rdparty/vulkan/include"
+    CACHE PATH "Khronos Vulkan headers (vulkan/vulkan.h)")
+set(VULKAN_HEADERS "${GT4_VULKAN_HEADERS}")
 if(GT4_EE_PROFILE STREQUAL "production")
     set(GAME_LIBRARY "${GT4_ASSETS_ROOT}/private/reference-acceleration-study/runtime-build/ps2game.lib")
     set(expected_game_library_hash "c837d13dae027f377aecdb0c39834ede2e9463eabf7f767fda6a3c5a0762de1f")
@@ -348,7 +352,35 @@ if(GT4_LICENSE_GUARD_SOURCE)
         "${guard_pin_path}")
     set(GT4_LICENSE_GUARD_ENABLED ON)
 endif()
+# P1 step 0 (docs/switch/PRIORITIES.md): the per-screen VU1/GS map log (native/map_log.hpp). Needs a port made with
+# `scripts/prepare_external_vulkan.py <port> --map-hooks`, which derives gs.cpp, vu_micro.cpp and gif.cpp with the hooks.
+# The hooks record only when GT4_MAP_LOG names an output file. Not for release builds.
+option(GT4_MAP_LOG "Build the per-screen VU1/GS map log (PC map build, P1 step 0)" OFF)
+if(GT4_MAP_LOG)
+    if(GT4_PERF_RUNTIME_SOURCE OR GT4_SHAPE_RUNTIME_SOURCE)
+        message(FATAL_ERROR "GT4_MAP_LOG takes the donor vu_micro.cpp and gif.cpp; it does not combine with a runtime capsule")
+    endif()
+    foreach(map_source IN ITEMS gs.cpp vu_micro.cpp gif.cpp)
+        if(NOT EXISTS "${PORT}/${map_source}")
+            message(FATAL_ERROR "GT4_MAP_LOG needs ${PORT}/${map_source}; run prepare_external_vulkan.py with --map-hooks")
+        endif()
+        file(STRINGS "${PORT}/${map_source}" map_hook_lines REGEX "gt4::map_log::")
+        if(NOT map_hook_lines)
+            message(FATAL_ERROR "${PORT}/${map_source} has no map log hooks; run prepare_external_vulkan.py with --map-hooks")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PORT}/${map_source}")
+    endforeach()
+    list(FILTER RUNTIME_FILES EXCLUDE REGEX "/runtime/src/vu_micro\\.cpp$")
+    list(FILTER RUNTIME_FILES EXCLUDE REGEX "/runtime/src/gs/gif\\.cpp$")
+    list(APPEND RUNTIME_FILES "${PORT}/vu_micro.cpp" "${PORT}/gif.cpp" map_log.cpp)
+    # The derived files include the donor's headers by their own folders' names.
+    set_source_files_properties("${PORT}/vu_micro.cpp" PROPERTIES INCLUDE_DIRECTORIES "${DONOR}/runtime/src")
+    set_source_files_properties("${PORT}/gif.cpp" PROPERTIES INCLUDE_DIRECTORIES "${DONOR}/runtime/src/gs")
+endif()
 add_library(ps2runtime_vulkan STATIC ${RUNTIME_FILES} "${PORT}/gs.cpp" "${PORT}/gpu.cpp" native_vulkan.cpp)
+if(GT4_MAP_LOG)
+    target_compile_definitions(ps2runtime_vulkan PUBLIC GT4_MAP_LOG)
+endif()
 # Pure pacing types (present mode names, rate control) shared by the host and the Vulkan adapter.
 add_library(gt4_pacing STATIC pacing.cpp)
 target_compile_options(gt4_pacing PRIVATE /W4)
@@ -986,6 +1018,8 @@ add_executable(gt4vulkan "${PORT}/main.cpp" game_main.cpp standalone.cpp window.
 target_sources(gt4vulkan PRIVATE camera_360_hook.cpp fov_adjust_hook.cpp)
 # TASK-095: the same for the 2D overlay ortho calls and the strobe text (native/display_aspect.hpp).
 target_sources(gt4vulkan PRIVATE display_aspect_hook.cpp)
+# P1 step 0: the PC side of the Switch units' movie hooks (all "not handled"), for an EE library built from those units.
+target_sources(gt4vulkan PRIVATE movie_hooks_pc.cpp)
 if(GT4_TARGET STREQUAL "spec2")
     # TASK-100 S4: the second target links its own library, so it gets its own executable and never replaces v2.00.
     set_target_properties(gt4vulkan PROPERTIES OUTPUT_NAME gt4vulkan-spec2)

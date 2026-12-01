@@ -83,13 +83,88 @@ def apply_gs_stream_hooks(source):
     return result
 
 
+# P1 step 0 (docs/switch/PRIORITIES.md) map log: (anchor, replacement) pairs per derived file, selected by --map-hooks and
+# built with -DGT4_MAP_LOG=ON (native/map_log.hpp). Every hook tests gt4::map_log::enabled() first, which stays false
+# unless GT4_MAP_LOG names an output file, so the game runs as without the hooks. Same rules as the GS stream seam: each
+# anchor occurs exactly once, and removing the replacements restores the input.
+MAP_LOG = '::gt4::map_log::'
+MAP_SOURCE_PINS = {
+    'runtime/src/vu_micro.cpp': '5fc349d96364f72818da96cd2376637421d3d4d9150547c22034863c15d22a1d',
+    'runtime/src/gs/gif.cpp': 'eee761d759464b18fa84ca0970dd76fad5da6b7ce594a0b8383905d7016d1884',
+}
+MAP_GS_HOOKS = [
+    ('#include "gif.hpp"\n', '#include "gif.hpp"\n#include "map_log.hpp"\n'),
+    # One primitive drawn: its type, the PRIM or PRMODE attributes that apply, and the registers of their context.
+    ('    if (draw) {\n        if (cpu_raster()) raster::draw(s, s.queue, needed);\n',
+     '    if (draw) {\n        if (' + MAP_LOG + 'enabled()) {\n'
+     '            const std::uint64_t map_attributes = (s.prmodecont & 1u) ? s.prim : s.prmode;\n'
+     '            const Context &map_context = s.ctx[(map_attributes >> 9) & 1u];\n'
+     '            ' + MAP_LOG + 'on_gs_primitive(prim, map_attributes, map_context.tex0, map_context.alpha, '
+     'map_context.test, map_context.frame, map_context.zbuf);\n'
+     '        }\n'
+     '        if (cpu_raster()) raster::draw(s, s.queue, needed);\n'),
+    # TRXDIR: an image transfer starts (upload, read-back or local copy).
+    ('        s.trxdir = value;\n        g_transfer = Transfer{};\n',
+     '        s.trxdir = value;\n        if (' + MAP_LOG + 'enabled()) ' + MAP_LOG + 'on_gs_transfer(value, s.bitbltbuf, s.trxreg);\n'
+     '        g_transfer = Transfer{};\n'),
+]
+MAP_VU_HOOKS = [
+    ('#include "vu_micro.hpp"\n', '#include "vu_micro.hpp"\n#include "map_log.hpp"\n'),
+    # The program key of each cached candidate, so a call can be named without hashing the code again.
+    ('struct Candidate {\n    std::vector<std::uint32_t> runs;\n',
+     'struct Candidate {\n    std::uint64_t map_key = 0;\n    std::vector<std::uint32_t> runs;\n'),
+    ('struct EntryCache {\n    std::uint32_t generation = 0;\n',
+     'struct EntryCache {\n    std::uint64_t map_key = 0;\n    std::uint32_t generation = 0;\n'),
+    ('            e.function = c.function;\n            e.jit = c.jit;\n            return e.function;\n',
+     '            e.function = c.function;\n            e.jit = c.jit;\n            e.map_key = c.map_key;\n'
+     '            return e.function;\n'),
+    ('    const std::uint64_t key = program_key(g_vu1_code, pcs, address & 16383u);\n',
+     '    const std::uint64_t key = program_key(g_vu1_code, pcs, address & 16383u);\n    e.map_key = key;\n'),
+    ('    c.jit = e.jit;\n    if (e.candidates.size() < 8)',
+     '    c.jit = e.jit;\n    c.map_key = key;\n    if (e.candidates.size() < 8)'),
+    # Every VU1 program run, AOT or interpreted: lookup() is cached per entry, so a second call costs one compare.
+    ('void run_entry(int unit, std::uint32_t pc) {\n'
+     '    static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;\n',
+     'void run_entry(int unit, std::uint32_t pc) {\n'
+     '    static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;\n'
+     '    if (unit == 1 && ' + MAP_LOG + 'enabled()) {\n'
+     '        lookup(pc);\n'
+     '        ' + MAP_LOG + 'on_vu1_program(g_entries[(pc & 16383u) >> 3].map_key, pc & 16383u);\n'
+     '    }\n'),
+]
+MAP_GIF_HOOKS = [
+    ('#include "gif.hpp"\n', '#include "gif.hpp"\n#include "map_log.hpp"\n'),
+    # The GIF path of the packet the GS draws now (1 = VU1 XGKICK, 2 = VIF1 DIRECT, 3 = GIF DMA from the EE).
+    ('void render(int path, const std::uint8_t *data, std::uint32_t qwc) {\n    GsSink sink{path};\n',
+     'void render(int path, const std::uint8_t *data, std::uint32_t qwc) {\n'
+     '    if (' + MAP_LOG + 'enabled()) ' + MAP_LOG + 'set_gif_path(path);\n    GsSink sink{path};\n'),
+]
+
+
+def apply_hooks(source, hooks, name):
+    """Splices (anchor, replacement) pairs into a derived donor file; checks that removing them restores the input."""
+    result = source
+    for anchor, replacement in hooks:
+        if result.count(anchor) != 1:
+            raise ValueError(f'{name} anchor changed in the donor source: {anchor[:60]!r}')
+        result = result.replace(anchor, replacement)
+    inverse = result
+    for anchor, replacement in reversed(hooks):
+        if inverse.count(replacement) != 1:
+            raise ValueError(f'Unexpected {name} hook reversal')
+        inverse = inverse.replace(replacement, anchor)
+    if inverse != source:
+        raise ValueError(f'{name} hooks do not reverse to the input')
+    return result
+
+
 def replace_section(source, start, end, replacement):
     first = source.index(start)
     last = source.index(end, first)
     return source[:first] + replacement + '\n\n' + source[last:]
 
 
-def prepare(output, assets_root=None, gs_stream=False):
+def prepare(output, assets_root=None, gs_stream=False, map_hooks=False):
     output = output.resolve()
     assets_root = Path(assets_root or ROOT).resolve()
     # A worktree has no private/ of its own: the derived port may live in the assets checkout's private/.
@@ -153,7 +228,20 @@ std::uint32_t g_decoded_used = 0;'''
     graphics_source = graphics_source.replace('"gpu/gpu.hpp"', '"gpu.hpp"')
     if gs_stream:
         graphics_source = apply_gs_stream_hooks(graphics_source)
+    if map_hooks:
+        graphics_source = apply_hooks(graphics_source, MAP_GS_HOOKS, 'Map log (gs.cpp)')
     (output / 'gs.cpp').write_text(graphics_source, encoding='utf-8')
+    # P1 step 0 map log: derived vu_micro.cpp and gif.cpp (native/CMakeLists.txt takes them with GT4_MAP_LOG=ON).
+    for name in ('vu_micro.cpp', 'gif.cpp'):
+        (output / name).unlink(missing_ok=True)
+    if map_hooks:
+        for relative, expected in MAP_SOURCE_PINS.items():
+            if hashlib.sha256((donor_root / relative).read_bytes()).hexdigest() != expected:
+                raise ValueError(f'Donor source differs from qualified version: {relative}')
+        micro = (donor_root / 'runtime/src/vu_micro.cpp').read_text(encoding='utf-8')
+        (output / 'vu_micro.cpp').write_text(apply_hooks(micro, MAP_VU_HOOKS, 'Map log (vu_micro.cpp)'), encoding='utf-8')
+        gif = (donor_root / 'runtime/src/gs/gif.cpp').read_text(encoding='utf-8')
+        (output / 'gif.cpp').write_text(apply_hooks(gif, MAP_GIF_HOOKS, 'Map log (gif.cpp)'), encoding='utf-8')
     host = donor.parents[3] / 'host/main.cpp'
     host_source = host.read_text(encoding='utf-8')
     # Preserve the donor's CLI while refusing a silent CPU raster fallback.
@@ -168,5 +256,7 @@ if __name__ == '__main__':
     parser.add_argument('--assets-root', type=Path)
     parser.add_argument('--gs-stream-hooks', action='store_true',
                         help='Splice the TASK-035 GS stream seam into gs.cpp (GT4_RENDERER=pcsx2; slice191)')
+    parser.add_argument('--map-hooks', action='store_true',
+                        help='P1 step 0: add the VU1/GS map log hooks (gs.cpp, vu_micro.cpp, gif.cpp; GT4_MAP_LOG=ON)')
     options = parser.parse_args()
-    prepare(options.output, options.assets_root, options.gs_stream_hooks)
+    prepare(options.output, options.assets_root, options.gs_stream_hooks, options.map_hooks)

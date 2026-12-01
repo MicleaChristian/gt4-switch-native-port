@@ -485,11 +485,42 @@ int gt4_vu_native_27a8 = 1;  // NX-2026-11-28-EA: program 0x27a8 alone; 0 with `
 int gt4_vu_native_top = 1;  // NX-2026-11-28-EC: entries 0x1b88 and 0x1c78; 0 with `vunativetop.off`
 int gt4_vu_native_clip = 1;  // NX-2026-11-29-EI: clipper of program 0x27a8 (tools/vu_recomp/src/vu1_native_clip.hpp); 0 with `vuclip.off`
 int gt4_vu_native_loops = 1;  // NX-2026-11-29-ER: the small vertex loops (tools/vu_recomp/src/vu1_native_loops.hpp); 0 with `vunativeloops.off`
+int gt4_vu0_fast = 1;  // NX-2026-11-29-ES: four-lane VU0 macro operations in the EE code (native/vu0_macro_fast.hpp); 0 with `vu0fast.off`
+// NX-2026-11-29-EU: generated VU0 micro programs (VCALLMS; runtime vu_micro.cpp vu0aot, private/switch-vu0-gen);
+// 0 with `vu0aot.off`. gt4_vu0_verify_every: every Nth generated call is checked against the exact interpreter
+// (which result stands); 64 with `vu0verify.on`, 0 (off) otherwise.
+int gt4_vu0_aot = 1;
+int gt4_vu0_verify_every = 0;
+int gt4_vu0_native = 1;  // NX-2026-11-29-EX: hand-written VU0 programs (tools/vu_recomp/src/vu0_native_programs.hpp); 0 with `vu0native.off`
 // NX-2026-11-28-EE: how long a thread with an empty input queue looks for new work before it
 // sleeps (GS thread: gs_thread_main; VU thread: runtime gs/queue.cpp, Ring::wait_for_work).
 // [0] GS thread, [1] VU thread: times work came while looking, times the thread went to sleep.
 int gt4_queue_spin_us = 300;
 unsigned long long gt4_queue_spin_hits[2] = {0, 0}, gt4_queue_spin_sleeps[2] = {0, 0};
+// NX-2026-11-29-EY: queue payloads copied with `dc zva` on each whole destination line (runtime
+// gs/queue.cpp, Ring::post): 0 off, 1 on, 2 (this build) on and off in turns of 600 guest frames,
+// so one run measures both (perf_nx.cpp on_vblank flips gt4_ring_zva_now and logs `[ring-zva]`).
+// `ringzva.on` / `ringzva.off` pin it.
+// NX-2026-11-29-EZ: 0 by default since run EY (on: 49.5 fps on the heaviest menu screen, off: 51.4;
+// the copy got a little faster, the VU thread reading the lines got slower); `ringzva.ab` gives 2.
+int gt4_ring_zva = 0;
+int gt4_ring_zva_now = 0;
+// NX-2026-12-01-FI: payloads the VU ring has sent before go out as a short "replay" packet (runtime
+// gs/queue.cpp, "Repeated payloads"): 0 off (`ringdedupe.off`), 1 on (`ringdedupe.on`), 2 (this
+// build) on and off in turns of 600 guest frames so one run measures both. perf_nx.cpp on_vblank
+// sets gt4_ring_dedupe_now and logs `[ring-dedupe]` at every turn with the bytes of the turn:
+// replayed, stored, hashed and sent in full, sent without hashing.
+// NX-2026-12-01-FL: 1 by default (was 2, in turns). Run FJ on the fixed bench scene: replays alone gave no
+// frame rate (on and off within 0.1 fps), and turns of 600 frames beat against that screen's animation
+// period of about 960 frames. `ringdedupe.ab` gives the turns back.
+int gt4_ring_dedupe = 1;
+int gt4_ring_dedupe_now = 0;
+unsigned long long gt4_ring_dedupe_bytes[4] = {0, 0, 0, 0};
+// NX-2026-12-01-FL: sources that keep replaying are sent by reference (runtime gs/queue.cpp, "By
+// reference"): the main thread no longer reads them, the VU thread checks them. 0 with `ringbyref.off`.
+// Stats: bytes sent by reference, references found equal, references found changed.
+int gt4_ring_byref = 1;
+unsigned long long gt4_ring_byref_stats[3] = {0, 0, 0};
 }
 
 extern "C" void gt4_switch_vu_forward(std::uint32_t type, std::uint32_t arg0, std::uint32_t arg1,

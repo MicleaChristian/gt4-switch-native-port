@@ -59,9 +59,20 @@ bool RegisterFile::ZbufUsesColourLayout(int context) const {
     return context_[context & 1].zbufUsesColourLayout;
 }
 
+// NX-2026-12-01-FO: a write to the NOP register (0x7F) does nothing on a GS. The Switch port's native graphics
+// layer uses such writes as markers in the game's display list (switch/source/pgl_native_nx.cpp); the hook is
+// null everywhere else.
+extern "C" {
+void (*gt4_gs_native_marker_hook)(std::uint64_t data) = nullptr;
+}
+
 RegisterWriteResult RegisterFile::Write(uint8_t address, uint64_t data, CounterSet& counters) {
     RegisterWriteResult result;
     result.recognised = true;
+    if (address == reg::kNop) {
+        if (gt4_gs_native_marker_hook) gt4_gs_native_marker_hook(data);
+        return result;
+    }
 
     // Environment registers.
     switch (address) {

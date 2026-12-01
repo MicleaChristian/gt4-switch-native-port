@@ -11,8 +11,30 @@
 #include "ps2/vu.hpp"
 #include "ps2/vu_ops.hpp"
 #include "vu_recomp_contract.hpp"
+#include "program_identity.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+// NX-2026-11-29-EU: VU0 AOT on the Switch (scripts/vu0_aot_overlay.inc, slice 160, with the changes marked
+// NX-2026-11-29-EU below). gt4_vu0_aot: 0 with `vu0aot.off`; gt4_vu0_verify_every: N with
+// `vu0verify.on` (every Nth compiled call is checked against the exact interpreter, whose result
+// stands). Both are defined in switch/source/coregs_nx.cpp.
+extern "C" int gt4_vu0_aot, gt4_vu0_verify_every;
+
+namespace gt4::vugen::vu0 {
+extern const ProgramEntry kPrograms[];
+extern const std::uint32_t kProgramCount;
+}
+#include "vu_recomp_contract.hpp"
 #include "vu1_native_2058.hpp"  // NX-2026-11-28-DO
 #include "vu1_native_27a8.hpp"  // NX-2026-11-28-EA
+#include "vu1_native_clip.hpp"  // NX-2026-11-29-EI
+#include "vu1_native_loops.hpp"  // NX-2026-11-29-ER
+#include "vu0_native_programs.hpp"  // NX-2026-11-29-EX
 #include "program_identity.hpp"
 
 #include <cstdio>
@@ -26,6 +48,9 @@ extern "C" {
 extern int gt4_frameskip_n;
 extern int gt4_vu_native;  // NX-2026-11-28-DO: switch/source/coregs_nx.cpp
 extern int gt4_vu_native_27a8;  // NX-2026-11-28-EA: switch/source/coregs_nx.cpp
+extern int gt4_vu_native_top;  // NX-2026-11-28-EC: switch/source/coregs_nx.cpp
+extern unsigned long long gt4_native_top_calls[2], gt4_native_top_done[2];  // NX-2026-11-28-EC: defined below
+extern unsigned long long gt4_native_kick_calls[2], gt4_native_kick_done[2];  // NX-2026-11-29-EP: defined below
 extern unsigned gt4_fs_vu_frame;
 extern unsigned long long gt4_fs_vu_skipped;
 }
@@ -860,6 +885,8 @@ Slot g_slots[2048];
 //    and after, the microcode image, and the GIF packets the call sent (XGKICK). The packets are
 //    collected and then sent on to the GS, so the picture is unchanged. The file stops growing
 //    at 48 MiB. Writing happens on the VU thread and stalls it; expect hitches while capturing.
+//    NX-2026-11-29-EQ: since then the limit is 192 MiB (vu1cap::kMaxBytes), and every program also
+//    gets up to 64 records spread over the run (vu1cap::wanted_spread).
 //
 // vu1cap.bin, little endian: "VU1CAP01", u32 sizeof(Vu0Regs), u32 data bytes, u32 code bytes;
 // then records: u32 0x31434552 ("REC1"), u64 key, u32 entry, u32 call number, u32 packet count,
@@ -889,6 +916,40 @@ void put(const void *data, std::size_t bytes) {
 }
 
 bool wanted(std::uint32_t call) { return call <= 3u || call == 100u || call == 1000u || call == 10000u; }
+// NX-2026-11-28-EB: the programs the native work turns to next get many more records, spread
+// over the run (every 701st call, at most 80 each): the two strip programs that read VIF TOP
+// (entries 0x1c78 and 0x1b88) and the two re-entries into the 0x27a8 loop after its clipper
+// (entries 0x2978 and 0x2908). Six records each were too few to check a replacement against;
+// of the re-entries only one captured call ran to its end without the clipper.
+std::uint32_t g_wide_records[4] = {};
+bool wanted_wide(std::uint64_t key, std::uint32_t call) {
+    static const std::uint64_t kWide[4] = {0x53c6fd6da077a2c8ull, 0x8173ac7bca9d4be3ull, 0xfe9d9cc37bf0d9f7ull, 0x2e09b6fb7b2f8147ull};
+    for (int i = 0; i < 4; ++i) {
+        if (key != kWide[i]) continue;
+        if (call % 701u != 5u || g_wide_records[i] >= 80u) return false;
+        ++g_wide_records[i];
+        return true;
+    }
+    return false;
+}
+// NX-2026-11-29-EQ: every program gets records spread over the run, not only the four above: one
+// whenever at least two seconds have passed since its last spread record, from its fifth call on,
+// up to 64 per program. A program that runs all race long (0x10a8, 0x0b48, 0x0b08, 0x2300, 0x0080,
+// 0x1058, 0x1cc8 ...) gets its 64 within about two minutes of play, from the places it ran in;
+// one console run gives reference calls for all of them. The file limit is 192 MiB (kMaxBytes).
+constexpr std::uint64_t kMaxBytes = 192ull << 20;
+constexpr std::uint32_t kSpreadRecords = 64u;
+constexpr std::uint64_t kSpreadTicks = 2ull * 19200000ull;  // two seconds of the 19.2 MHz counter
+std::uint64_t g_spread_tick[kMaxPrograms] = {};
+std::uint8_t g_spread_records[kMaxPrograms] = {};
+bool wanted_spread(std::size_t index, std::uint32_t call) {
+    if (call < 5u || g_spread_records[index] >= kSpreadRecords) return false;
+    const std::uint64_t now = ticks();
+    if (g_spread_records[index] != 0u && now - g_spread_tick[index] < kSpreadTicks) return false;
+    g_spread_tick[index] = now;
+    ++g_spread_records[index];
+    return true;
+}
 
 void report(std::uint64_t now) {
     const double window_ticks = static_cast<double>(now - g_window_start);
@@ -902,8 +963,34 @@ void report(std::uint64_t now) {
         // triangle crossed a clip plane.
         const gt4::vunative::Stats27a8 &m = gt4::vunative::g_stats_27a8;
         std::fprintf(stderr,
-                     "[vu1-native] 27a8: on=%d calls=%llu native=%llu shape=%llu consts=%llu values=%llu clipper=%llu vertices=%llu\n",
-                     gt4_vu_native && gt4_vu_native_27a8, m.calls, m.native, m.shape, m.consts, m.values, m.clipper, m.vertices);
+                     "[vu1-native] 27a8: on=%d calls=%llu native=%llu shape=%llu consts=%llu values=%llu clipper=%llu vertices=%llu with_clipper=%llu\n",
+                     gt4_vu_native && gt4_vu_native_27a8, m.calls, m.native, m.shape, m.consts, m.values, m.clipper, m.vertices,
+                     m.with_clipper);  // NX-2026-11-29-EJ: with_clipper: calls taken natively that ran the clipper
+        // NX-2026-11-28-EC: these calls are also counted in the two lines above.
+        std::fprintf(stderr, "[vu1-native] entries with prologue: on=%d 1b88 calls=%llu native=%llu | 1c78 calls=%llu native=%llu\n",
+                     gt4_vu_native && gt4_vu_native_top, gt4_native_top_calls[0], gt4_native_top_done[0], gt4_native_top_calls[1],
+                     gt4_native_top_done[1]);
+        // NX-2026-11-29-EP: the same loops through the prologue that kicks a packet first (also counted above).
+        std::fprintf(stderr, "[vu1-native] entries with packet first: 1b60 calls=%llu native=%llu | 1c50 calls=%llu native=%llu\n",
+                     gt4_native_kick_calls[0], gt4_native_kick_done[0], gt4_native_kick_calls[1], gt4_native_kick_done[1]);
+        // NX-2026-11-29-ER: the small vertex loops (calls that reached them, taken natively, handed
+        // to the translated program because of shape, constants or values, vertices done natively).
+        {
+            const gt4::vunative::StatsLoop *loops[] = {&gt4::vunative::g_stats_10a8, &gt4::vunative::g_stats_0418, &gt4::vunative::g_stats_0b48,
+                                                        &gt4::vunative::g_stats_1508, &gt4::vunative::g_stats_itof};
+            const char *names[] = {"10a8", "0418", "0b48", "1508", "itof"};
+            for (int i = 0; i < 5; ++i)
+                std::fprintf(stderr, "[vu1-native] loop %s: on=%d calls=%llu native=%llu shape=%llu consts=%llu values=%llu vertices=%llu\n", names[i],
+                             gt4_vu_native && gt4_vu_native_loops, loops[i]->calls, loops[i]->native, loops[i]->shape, loops[i]->consts,
+                             loops[i]->values, loops[i]->vertices);
+        }
+        // NX-2026-11-29-EI: runs of the hand-written clipper (called from the translated programs
+        // 0x27a8, 0x1c78, 0x2908 and 0x2978). inside: the triangle fits in the guard band and the
+        // strip draws it; culled: it faces away; clipped: written as its own packet; gone: nothing
+        // was left after the planes.
+        const gt4::vunative::StatsClip &k = gt4::vunative::g_stats_clip;
+        std::fprintf(stderr, "[vu1-native] clipper: on=%d calls=%llu inside=%llu culled=%llu clipped=%llu gone=%llu vertices=%llu\n",
+                     gt4_vu_native && gt4_vu_native_clip, k.calls, k.inside, k.culled, k.clipped, k.gone, k.vertices);
     }
     std::uint64_t total = 0;
     for (std::size_t i = 0; i < kMaxPrograms; ++i) total += g_window_ticks[i];
@@ -970,6 +1057,12 @@ void aot_run_interpreter_from(std::uint32_t pc) {
 
 // Runs the emitted function. BudgetExhausted leaves state committed at resume_pc,
 // and the interpreter continues from there (runtime contract, vu1_aot.hpp).
+// NX-2026-11-28-EC: calls of the entries 0x1b88 and 0x1c78 and how many ran natively.
+extern "C" {
+unsigned long long gt4_native_top_calls[2] = {0, 0}, gt4_native_top_done[2] = {0, 0};
+unsigned long long gt4_native_kick_calls[2] = {0, 0}, gt4_native_kick_done[2] = {0, 0};  // NX-2026-11-29-EP: 1b60, 1c50
+}
+
 void aot_run_compiled(const gt4::vugen::ProgramEntry &program) {
 #if defined(__SWITCH__)
     // NX-2026-11-28-DO: hand-written program in place of the translated one
@@ -984,6 +1077,55 @@ void aot_run_compiled(const gt4::vugen::ProgramEntry &program) {
     if (gt4_vu_native && gt4_vu_native_27a8 && program.entry == gt4::vunative::kEntry27a8 &&
         program.key == gt4::vunative::kKey27a8 && gt4::vunative::run_27a8(g_vu1, g_vu1_mem))
         return;
+    // NX-2026-11-28-EC: the same two loops entered through their four-instruction prologue
+    // (VI2 = VIF TOP, first vertex, VI14 = 0), which is how the game calls them most of the time.
+    // `vunativetop.off` turns these two entries off.
+    if (gt4_vu_native && gt4_vu_native_top) {
+        if (program.entry == gt4::vunative::kEntry1b88 && program.key == gt4::vunative::kKey1b88) {
+            ++gt4_native_top_calls[0];
+            if (gt4::vunative::run_1b88(g_vu1, g_vu1_mem)) {
+                ++gt4_native_top_done[0];
+                return;
+            }
+        } else if (gt4_vu_native_27a8 && program.entry == gt4::vunative::kEntry1c78 && program.key == gt4::vunative::kKey1c78) {
+            ++gt4_native_top_calls[1];
+            if (gt4::vunative::run_1c78(g_vu1, g_vu1_mem)) {
+                ++gt4_native_top_done[1];
+                return;
+            }
+        } else if (program.entry == gt4::vunative::kEntry1b60 && program.key == gt4::vunative::kKey1b60) {
+            // NX-2026-11-29-EP: the prologue that leaves a packet to kick first (VI14 = TOP + 217).
+            ++gt4_native_kick_calls[0];
+            if (gt4::vunative::run_1b60(g_vu1, g_vu1_mem)) {
+                ++gt4_native_kick_done[0];
+                return;
+            }
+        } else if (gt4_vu_native_27a8 && program.entry == gt4::vunative::kEntry1c50 && program.key == gt4::vunative::kKey1c50) {
+            ++gt4_native_kick_calls[1];
+            if (gt4::vunative::run_1c50(g_vu1, g_vu1_mem)) {
+                ++gt4_native_kick_done[1];
+                return;
+            }
+        }
+    }
+    // NX-2026-11-29-ER: the small vertex loops (tools/vu_recomp/src/vu1_native_loops.hpp); each
+    // ends with the program's own jump to a register, handed to interpret() as the translated
+    // program does. `vunativeloops.off` turns them off.
+    if (gt4_vu_native && gt4_vu_native_loops) {
+        namespace vn = gt4::vunative;
+        bool done = false;
+        switch (program.entry) {
+        case vn::kEntry10a8: done = program.key == vn::kKey10a8 && vn::run_10a8(g_vu1, g_vu1_mem); break;
+        case vn::kEntry0418: done = program.key == vn::kKey0418 && vn::run_0418(g_vu1, g_vu1_mem); break;
+        case vn::kEntry0b48: done = program.key == vn::kKey0b48 && vn::run_0b48(g_vu1, g_vu1_mem); break;
+        case vn::kEntry1508: done = program.key == vn::kKey1508 && vn::run_1508(g_vu1, g_vu1_mem); break;
+        case vn::kEntry1058: done = program.key == vn::kKey1058 && vn::run_1058(g_vu1, g_vu1_mem); break;
+        case vn::kEntry0b08: done = program.key == vn::kKey0b08 && vn::run_0b08(g_vu1, g_vu1_mem); break;
+        case vn::kEntry03d8: done = program.key == vn::kKey03d8 && vn::run_03d8(g_vu1, g_vu1_mem); break;
+        default: break;
+        }
+        if (done) return;
+    }
 #endif
     gt4::vugen::RunContext context{gt4::vugen::kInterpreterInstructionBudget, 0};
     if (program.function(g_vu1, g_vu1_mem, context) == gt4::vugen::RunStatus::BudgetExhausted) {
@@ -1125,6 +1267,10 @@ bool aot_run_if_registered(std::uint32_t entry) {
                     vu1cap::g_file = std::fopen("vu1cap.bin", "wb");
                     if (vu1cap::g_file) {
                         vu1cap::g_capture = 1;
+                        // NX-2026-11-28-EB: a capture is the reference the hand-written programs
+                        // are checked against, so it must come from the translated ones.
+                        gt4_vu_native = 0;
+                        std::fprintf(stderr, "[vu1-prog] capture: hand-written VU1 programs are off for this run\n");
                         const std::uint32_t sizes[3] = {static_cast<std::uint32_t>(sizeof(Vu0Regs)),
                                                         static_cast<std::uint32_t>(sizeof g_vu1_mem), 16384u};
                         vu1cap::put("VU1CAP01", 8);
@@ -1135,20 +1281,27 @@ bool aot_run_if_registered(std::uint32_t entry) {
                 }
             }
             const std::uint32_t call = ++vu1cap::g_calls[index];
-            const bool capture = vu1cap::g_capture == 1 && !g_kick_sink && vu1cap::wanted(call) &&
-                                 vu1cap::g_file_bytes < (48ull << 20);
+            // NX-2026-11-29-EQ: wanted_spread (records for every program over the run) and the
+            // file limit kMaxBytes (was 96 MiB).
+            const bool capture = vu1cap::g_capture == 1 && !g_kick_sink && vu1cap::g_file_bytes < vu1cap::kMaxBytes &&
+                                 (vu1cap::wanted(call) || vu1cap::wanted_wide(program->key, call) || // NX-2026-11-28-EB
+                                  vu1cap::wanted_spread(index, call));
             if (capture) {
                 const Vu0Regs regs_before = g_vu1;
+                // NX-2026-11-28-EB: VIF TOP and ITOP as the program will read them.
+                const std::uint32_t top_before = (top() & 0xFFFFu) | ((itop() & 0xFFFFu) << 16);
                 static std::vector<std::uint8_t> mem_before(sizeof g_vu1_mem);
                 std::memcpy(mem_before.data(), g_vu1_mem, sizeof g_vu1_mem);
                 std::vector<KickChunk> kicks;
                 g_kick_sink = &kicks;
                 aot_run_compiled(*program);
                 g_kick_sink = nullptr;
-                const std::uint32_t head[2] = {0x31434552u, 0u};
+                // NX-2026-11-28-EB: record tag "REC2": the tag is followed by one word, TOP in
+                // the low half and ITOP in the high half ("REC1" had no such word).
+                const std::uint32_t head[2] = {0x32434552u, top_before};
                 const std::uint64_t key = program->key;
                 const std::uint32_t tail[3] = {program->entry, call, static_cast<std::uint32_t>(kicks.size())};
-                vu1cap::put(head, 4);
+                vu1cap::put(head, 8);
                 vu1cap::put(&key, 8);
                 vu1cap::put(tail, sizeof tail);
                 vu1cap::put(&regs_before, sizeof regs_before);
@@ -1329,7 +1482,235 @@ void run_fast(int n, std::uint32_t address) {
     std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
 }
 
+// VU0 AOT overlay (slice 160). A generated VU0 program replaces run(0, entry) only when its key,
+// entry, image-wide flag and status bits and identity digest match the live VU0 code image. The
+// exact path is the donor run(0, pc): it always writes MAC, status and clip, which the EE reads with
+// CFC2. The interpreter hand-offs from generated code use that exact path, never run_fast.
+bool g_vu0_aot_enabled = true;
+
+namespace vu0aot {
+struct Counters {
+    std::uint64_t compiled = 0;
+    std::uint64_t interpreted = 0;
+    std::uint64_t budget_resumes = 0;
+    std::uint64_t handoffs = 0;
+    std::uint64_t identity_rejects = 0;
+    std::uint64_t verified = 0;
+    std::uint64_t mismatches = 0;
+};
+Counters g_counters;
+std::uint64_t g_verify_every = 0;
+std::uint64_t g_verify_seen = 0;
+bool g_verify_parsed = false;
+// True while an exact hand-off runs run(0, pc): the gate must not re-enter the table.
+bool g_suppressed = false;
+// True while a verification runs: nested calls do not start another verification.
+bool g_in_verify = false;
+struct Slot {
+    std::uint32_t generation = 0;
+    const gt4::vugen::ProgramEntry *program = nullptr;
+};
+Slot g_slots[512];
+}  // namespace vu0aot
+
+void vu0aot_parse_environment() {
+    if (vu0aot::g_verify_parsed) return;
+    vu0aot::g_verify_parsed = true;
+    if (const char *value = std::getenv("GT4_VU0_VERIFY")) vu0aot::g_verify_every = std::strtoull(value, nullptr, 10);
+    // NX-2026-11-29-EU: the Switch's switch files.
+    if (gt4_vu0_verify_every > 0) vu0aot::g_verify_every = static_cast<std::uint64_t>(gt4_vu0_verify_every);
+    if (!gt4_vu0_aot) g_vu0_aot_enabled = false;
+    std::fprintf(stderr, "[vu0-aot] on=%d verify_every=%llu programs=%u\n", g_vu0_aot_enabled ? 1 : 0,
+                 static_cast<unsigned long long>(vu0aot::g_verify_every), gt4::vugen::vu0::kProgramCount);
+}
+
+// Looks up the generated VU0 program for an entry. Cached per entry and per code generation (code_changed(0)).
+const gt4::vugen::ProgramEntry *vu0aot_find_program(std::uint32_t entry) {
+    const std::uint32_t address = entry & 4095u;
+    vu0aot::Slot &slot = vu0aot::g_slots[address >> 3];
+    if (slot.generation == g_generation[0]) return slot.program;
+    slot.generation = g_generation[0];
+    slot.program = nullptr;
+    // VU0 exact policy: the emitter forces the flag and status bits on, so the identity uses them too.
+    const std::vector<std::uint32_t> pcs = reachable(g_vu0_code, 4095u, address);
+    const std::uint64_t key = program_key(g_vu0_code, pcs, address);
+    for (std::size_t i = 0; i < gt4::vugen::vu0::kProgramCount; ++i) {
+        const gt4::vugen::ProgramEntry &candidate = gt4::vugen::vu0::kPrograms[i];
+        if (candidate.key != key || candidate.entry != address) continue;
+        if (!candidate.image_flags_used || !candidate.image_status_used ||
+            gt4::vurecomp::program_identity_digest(g_vu0_code, pcs, address, true, true, "GT4-VU0-PROGRAM-IDENTITY-1") != candidate.identity_sha256) {
+            ++vu0aot::g_counters.identity_rejects;
+            continue;
+        }
+        slot.program = &candidate;
+        break;
+    }
+    return slot.program;
+}
+
+// Exact interpreter hand-off from generated code: run(0, pc) with the gate off, as the donor runs every VU0 call.
+void vu0aot_exact_run(std::uint32_t pc) {
+    ++vu0aot::g_counters.handoffs;
+    const bool suppressed_before = vu0aot::g_suppressed;
+    vu0aot::g_suppressed = true;
+    run(0, pc);
+    vu0aot::g_suppressed = suppressed_before;
+}
+
+// Runs the emitted function. BudgetExhausted resumes on the exact path at resume_pc; no instruction of
+// the resumed segment has run (vu_recomp_contract.hpp).
+void vu0aot_run_compiled(const gt4::vugen::ProgramEntry &program, std::uint32_t budget = gt4::vugen::kInterpreterInstructionBudget) {
+    gt4::vugen::RunContext context{budget, 0, &vu0aot_exact_run};
+    // NX-2026-11-29-EX: hand-written programs (tools/vu_recomp/src/vu0_native_programs.hpp) in place
+    // of the generated ones; vu0aot_verify comes through here too, so `vu0verify.on` checks them.
+    gt4::vugen::RunStatus status;
+    if (gt4_vu0_native && program.key == gt4::vu0native::kKey0b3b && program.entry == gt4::vu0native::kEntry0b3b)
+        status = gt4::vu0native::run_0b3b(g_cpu.vu0, g_vu0_mem, context, program.function);
+    else
+        status = program.function(g_cpu.vu0, g_vu0_mem, context);
+    if (status == gt4::vugen::RunStatus::BudgetExhausted) {
+        ++vu0aot::g_counters.budget_resumes;
+        vu0aot_exact_run(context.resume_pc);
+    }
+}
+
+// Returns the first differing Vu0Regs field, or an empty string. Every field is compared: VU0 MAC,
+// status and clip are EE-visible.
+std::string vu0aot_first_regs_difference(const Vu0Regs &a, const Vu0Regs &b) {
+    for (int reg = 0; reg < 32; ++reg)
+        if (std::memcmp(&a.vf[reg], &b.vf[reg], 16) != 0) return "vf" + std::to_string(reg);
+    if (std::memcmp(&a.acc, &b.acc, 16) != 0) return "acc";
+    if (std::memcmp(a.vi, b.vi, sizeof a.vi) != 0) return "vi";
+    if (a.q != b.q) return "q";
+    if (a.p != b.p) return "p";
+    if (a.i != b.i) return "i";
+    if (a.r != b.r) return "r";
+    if (a.mac != b.mac) return "mac";
+    if (a.status != b.status) return "status";
+    if (a.clip != b.clip) return "clip";
+    if (a.cmsar0 != b.cmsar0) return "cmsar0";
+    if (a.tpc != b.tpc) return "tpc";
+    return {};
+}
+
+// Writes the pre-call state of the first mismatch for offline replay: entry, Vu0Regs pair, VU0 memory and code.
+void vu0aot_dump_mismatch(const Vu0Regs &before, const std::vector<std::uint8_t> &memory_before, std::uint32_t entry,
+                          const Vu0Regs &compiled, const Vu0Regs &interpreted) {
+    char name[64];
+    std::snprintf(name, sizeof name, "vu0-mismatch-%04X.dump", entry);
+    std::FILE *file = std::fopen(name, "wb");
+    if (!file) return;
+    const std::uint32_t header[1] = {entry};
+    std::fwrite(header, sizeof header, 1, file);
+    std::fwrite(&before, sizeof before, 1, file);
+    std::fwrite(&compiled, sizeof compiled, 1, file);
+    std::fwrite(&interpreted, sizeof interpreted, 1, file);
+    std::fwrite(memory_before.data(), 1, memory_before.size(), file);
+    std::fwrite(g_vu0_code, 1, 4096, file);
+    std::fclose(file);
+}
+
+// Sampled differential check: the generated program first, then the exact interpreter from the same
+// state. The interpreter result stands. Compared: all Vu0Regs fields and VU0 data memory.
+void vu0aot_verify(const gt4::vugen::ProgramEntry &program, std::uint32_t entry) {
+    vu0aot::g_in_verify = true;
+    const Vu0Regs before = g_cpu.vu0;
+    const std::vector<std::uint8_t> memory_before(g_vu0_mem, g_vu0_mem + sizeof g_vu0_mem);
+    {
+        gt4::perf::Scope scope(gt4::perf::Category::vu0_interpreter);
+        vu0aot_run_compiled(program);
+    }
+    const Vu0Regs compiled_regs = g_cpu.vu0;
+    const std::vector<std::uint8_t> compiled_memory(g_vu0_mem, g_vu0_mem + sizeof g_vu0_mem);
+    g_cpu.vu0 = before;
+    std::memcpy(g_vu0_mem, memory_before.data(), memory_before.size());
+    const bool suppressed_before = vu0aot::g_suppressed;
+    vu0aot::g_suppressed = true;
+    run(0, entry);
+    vu0aot::g_suppressed = suppressed_before;
+
+    ++vu0aot::g_counters.verified;
+    std::string difference = vu0aot_first_regs_difference(compiled_regs, g_cpu.vu0);
+    if (difference.empty() && std::memcmp(compiled_memory.data(), g_vu0_mem, compiled_memory.size()) != 0) difference = "memory";
+    if (!difference.empty()) {
+        ++vu0aot::g_counters.mismatches;
+        if (vu0aot::g_counters.mismatches <= 8) std::fprintf(stderr, "[vu0-verify] mismatch entry 0x%04X field %s\n", entry, difference.c_str());
+    }
+    if (!difference.empty() && vu0aot::g_counters.mismatches == 1) vu0aot_dump_mismatch(before, memory_before, entry, compiled_regs, g_cpu.vu0);
+    vu0aot::g_in_verify = false;
+}
+
+// Test seam: when disabled, run(0) always interprets (reference runs in differential tests).
+void vu0aot_set_enabled(bool enabled) { g_vu0_aot_enabled = enabled; }
+
+// Named counter for the controls: "compiled", "interpreted" or "identity_rejects" (0 for other names).
+std::uint64_t vu0aot_counter(const char *name) {
+    const vu0aot::Counters &c = vu0aot::g_counters;
+    if (std::strcmp(name, "compiled") == 0) return c.compiled;
+    if (std::strcmp(name, "interpreted") == 0) return c.interpreted;
+    if (std::strcmp(name, "identity_rejects") == 0) return c.identity_rejects;
+    return 0;
+}
+
+// Counter line for the performance report (native/perf_probe.cpp).
+void vu0_aot_report(std::FILE *out) {
+    const vu0aot::Counters &c = vu0aot::g_counters;
+    std::fprintf(out,
+                 "[perf] vu0_aot compiled_calls=%llu interpreted_calls=%llu budget_resumes=%llu handoffs=%llu identity_rejects=%llu verified=%llu verify_mismatches=%llu\n",
+                 static_cast<unsigned long long>(c.compiled), static_cast<unsigned long long>(c.interpreted),
+                 static_cast<unsigned long long>(c.budget_resumes), static_cast<unsigned long long>(c.handoffs),
+                 static_cast<unsigned long long>(c.identity_rejects), static_cast<unsigned long long>(c.verified),
+                 static_cast<unsigned long long>(c.mismatches));
+    // NX-2026-11-29-EX: the hand-written VU0 programs.
+    const gt4::vu0native::Stats &s = gt4::vu0native::g_stats_0b3b;
+    std::fprintf(out, "[vu0-native] on=%d 0b3b calls=%llu native=%llu budget=%llu\n", gt4_vu0_native, s.calls, s.native,
+                 s.budget);
+}
+
+// Returns true when the call was handled by a generated program. Calls that the exact path must
+// keep (VF0 or VI0 not in the architectural state the generated code assumes) are interpreted.
+bool vu0aot_run_if_registered(std::uint32_t entry) {
+    vu0aot_parse_environment();
+    static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;
+    const Vu0Regs &state = g_cpu.vu0;
+    const bool vf0_normal = state.vf[0].w[0] == 0 && state.vf[0].w[1] == 0 && state.vf[0].w[2] == 0 && state.vf[0].w[3] == fp::kOne;
+    const gt4::vugen::ProgramEntry *program = interpret_only || !vf0_normal || state.vi[0] != 0 ? nullptr : vu0aot_find_program(entry);
+    if (!program) {
+        ++vu0aot::g_counters.interpreted;
+        return false;
+    }
+    ++vu0aot::g_counters.compiled;
+    // Periodic counter line: every GT4_VU0_REPORT_EVERY compiled calls, or every 4096 with GT4_PERF.
+    // NX-2026-11-29-EU: the lambda's return type is std::uint64_t (unsigned long on AArch64, where
+    // strtoull's unsigned long long is a different type).
+    static const std::uint64_t report_every = []() -> std::uint64_t {
+        const char *period = std::getenv("GT4_VU0_REPORT_EVERY");
+        if (period) return std::strtoull(period, nullptr, 10);
+        return std::getenv("GT4_PERF") ? std::uint64_t{4096} : std::uint64_t{0};
+    }();
+    if (report_every && vu0aot::g_counters.compiled % report_every == 0) vu0_aot_report(stderr);
+    if (!vu0aot::g_in_verify && vu0aot::g_verify_every && ++vu0aot::g_verify_seen % vu0aot::g_verify_every == 0) {
+        vu0aot_verify(*program, entry & 4095u);
+        return true;
+    }
+    gt4::perf::Scope scope(gt4::perf::Category::vu0_interpreter);
+    vu0aot_run_compiled(*program);
+#if defined(__SWITCH__)
+    // NX-2026-11-29-EU: the counter line every 20 seconds of compiled calls.
+    {
+        static std::uint64_t last = 0;
+        const std::uint64_t now = vu1cap::ticks();
+        if (last == 0) last = now;
+        if (now - last > 20ull * 19200000ull) {
+            last = now;
+            vu0_aot_report(stderr);
+        }
+    }
+#endif
+    return true;
+}
 void run(int n, std::uint32_t address) {
+    if (n == 0 && g_vu0_aot_enabled && !vu0aot::g_suppressed && vu0aot_run_if_registered(address)) return;
     static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
     if (n == 1 && !exact) {
         interpret(n, address);

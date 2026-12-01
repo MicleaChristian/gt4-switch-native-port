@@ -32,11 +32,60 @@ index faf3ebe..a4cd9c8 100644
      return {from_double(to_double(a) / to_double(b)), false};
  }
  
+diff --git a/runtime/include/ps2/generated.hpp b/runtime/include/ps2/generated.hpp
+index 3d473fb..f84bf31 100644
+--- a/runtime/include/ps2/generated.hpp
++++ b/runtime/include/ps2/generated.hpp
+@@ -8,9 +8,32 @@
+ 
+ #include <cstdint>
+ 
++// NX-2026-12-01-FE: calling convention of the translated units, dispatch and call on the Switch.
++// A unit is one very large function that uses every callee-saved register, so each guest call
++// saved ten or more host registers on entry and restored them on return, although the translated
++// code keeps nothing in them across a guest call (it stores the guest registers into `c` before the
++// call and loads the live ones again after it). Run FC, GT mode menu: 4.2% of the main thread in the
++// first 128 bytes of the unit functions (those saves and the entry switch), about 30,000 guest
++// calls a frame. With GCC's preserve_none the callee saves nothing and the caller keeps what it
++// still needs (the `c` pointer and the depth). The attribute is part of the function type: a
++// pointer or declaration without it does not compile. Set by the generated units.hpp through
++// switch/tools/patch_ee_vu0_fast.py; empty everywhere else (PC builds).
++// NX-2026-12-01-FF: off again (GT4_UNIT_PRESERVE_NONE not defined). Run FE: the heaviest GT mode menu
++// screen fell from 50.1 to 48.6 fps (EE time 11.9 to 12.5 ms a frame). With every register lost over
++// a unit call the compiler kept the `c` pointer on the stack and loaded it again all over the unit
++// (unit_00E4: 5,611 loads from the stack against 1,664, 9% more instructions).
++#if defined(GT4_UNIT_PRESERVE_NONE) && defined(__SWITCH__) && defined(__GNUC__) && defined(__aarch64__) && defined(__has_attribute)
++#if __has_attribute(preserve_none)
++#define PS2_UNIT_ABI __attribute__((preserve_none))
++#endif
++#endif
++#ifndef PS2_UNIT_ABI
++#define PS2_UNIT_ABI
++#endif
++
+ namespace ps2 {
+ 
+-using UnitFn = void (*)(Cpu &, std::uint32_t entry, std::uint32_t depth);
++using UnitFn = void (PS2_UNIT_ABI *)(Cpu &, std::uint32_t entry, std::uint32_t depth);
+ 
+ inline constexpr std::uint32_t kMaxDepth = 192;
+ 
+@@ -33,8 +56,8 @@ struct ModuleInfo {
+ void register_units(const UnitInfo *units, std::uint32_t count);
+ void register_modules(const ModuleInfo *modules, std::uint32_t count);
+ 
+-void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth);
+-void call(Cpu &c, std::uint32_t target, std::uint32_t depth);
++PS2_UNIT_ABI void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth);  // NX-2026-12-01-FE: PS2_UNIT_ABI
++PS2_UNIT_ABI void call(Cpu &c, std::uint32_t target, std::uint32_t depth);      // NX-2026-12-01-FE: PS2_UNIT_ABI
+ void bad_entry(Cpu &c, std::uint32_t unit_base);
+ bool preempt(Cpu &c);
+ 
 diff --git a/runtime/include/ps2/memory.hpp b/runtime/include/ps2/memory.hpp
-index 56f61d0..1ce8933 100644
+index 56f61d0..641b5c2 100644
 --- a/runtime/include/ps2/memory.hpp
 +++ b/runtime/include/ps2/memory.hpp
-@@ -5,6 +5,19 @@
+@@ -5,14 +5,38 @@
  #include <cstdint>
  #include <cstring>
  
@@ -56,7 +105,26 @@ index 56f61d0..1ce8933 100644
  namespace ps2 {
  
  inline constexpr std::uint32_t kRamSize = 32u << 20;
-@@ -26,68 +39,68 @@ void slow_st64(std::uint32_t a, std::uint64_t v);
+ inline constexpr std::uint32_t kScratchpadBase = 0x70000000u;
+ inline constexpr std::uint32_t kScratchpadSize = 16u << 10;
+ 
++// NX-2026-12-01-FC: hidden on the Switch. The program is one position-independent executable, and
++// GCC reached these two arrays through the global offset table: every guest load and store in the
++// translated code first loaded g_ram's address from it (adrp, ldr, then the access; build FB, one
++// stretch of 32,768 instructions of unit_00E4: 849 such loads of g_ram and 153 of g_spr). Hidden,
++// the address is formed from the program counter (adrp, add) with no load. Run FB, GT mode menu:
++// ps2::fast, where that load sits, was 11.8% of the main thread.
++#if defined(__SWITCH__) && defined(__GNUC__)
++extern std::uint8_t g_ram[] __attribute__((visibility("hidden")));
++extern std::uint8_t g_spr[] __attribute__((visibility("hidden")));
++#else
+ extern std::uint8_t g_ram[];
+ extern std::uint8_t g_spr[];
++#endif
+ 
+ std::uint8_t slow_ld8(std::uint32_t a);
+ std::uint16_t slow_ld16(std::uint32_t a);
+@@ -26,68 +50,68 @@ void slow_st64(std::uint32_t a, std::uint64_t v);
  void slow_st128(std::uint32_t a, const Reg128 &v);
  
  template <typename T>
@@ -585,11 +653,56 @@ index 4491f35..b9f7972 100644
  }
  
  bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe) {
+diff --git a/runtime/src/dispatch.cpp b/runtime/src/dispatch.cpp
+index 654a6da..728480d 100644
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -143,9 +143,26 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
+     u->function(c, id, depth);
+ }
+ 
++#if defined(__SWITCH__)
++// NX-2026-12-01-FM: call census (switch/source/census_nx.cpp), measurement only; 0 unless `census.on`.
++extern "C" {
++extern int gt4_census_on;
++void gt4_census_call(std::uint32_t target, std::uint32_t depth);
++void gt4_census_return(std::uint32_t depth);
++}
++#endif
++
+ void call(Cpu &c, std::uint32_t target, std::uint32_t depth) {
+     c.pc = target;
+     if (depth >= kMaxDepth) return;
++#if defined(__SWITCH__)
++    if (__builtin_expect(gt4_census_on != 0, 0)) {
++        gt4_census_call(target, depth);
++        dispatch(c, 0, depth);
++        gt4_census_return(depth);
++        return;
++    }
++#endif
+     dispatch(c, 0, depth);
+ }
+ 
 diff --git a/runtime/src/dmac.cpp b/runtime/src/dmac.cpp
-index 50c5f37..561e200 100644
+index 50c5f37..ce4991e 100644
 --- a/runtime/src/dmac.cpp
 +++ b/runtime/src/dmac.cpp
-@@ -39,6 +39,10 @@ const std::uint8_t *source(std::uint32_t address) {
+@@ -10,6 +10,13 @@
+ #include "ps2/system.hpp"
+ #include "vif.hpp"
+ 
++#if defined(__SWITCH__)
++extern "C" {
++extern int gt4_census_on;  // NX-2026-12-01-FM: switch/source/census_nx.cpp
++void gt4_census_dma(int channel, std::uint32_t qwords);
++}
++#endif
++
+ #include "ps2/state.hpp"
+ 
+ #include <cstdio>
+@@ -39,6 +46,10 @@ const std::uint8_t *source(std::uint32_t address) {
      return g_ram + (address & (kRamSize - 16));
  }
  
@@ -600,8 +713,14 @@ index 50c5f37..561e200 100644
  std::uint8_t *target(std::uint32_t address) {
      if (address & 0x80000000u) return g_spr + (address & (kScratchpadSize - 1));
      return g_ram + (address & (kRamSize - 16));
-@@ -57,7 +61,20 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
+@@ -55,9 +66,26 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
+         for (std::uint32_t i = 0; i < qwc; ++i) std::memcpy(buffer.data() + i * 16, source(address + i * 16), 16);
+         data = buffer.data();
      }
++#if defined(__SWITCH__)
++    // NX-2026-12-01-FM: call census (switch/source/census_nx.cpp): which guest functions send to VIF0, VIF1, GIF.
++    if (__builtin_expect(gt4_census_on != 0, 0) && ch <= 2) gt4_census_dma(static_cast<int>(ch), qwc);
++#endif
      switch (ch) {
      case 0: vif::transfer(0, data, qwc); break;
 -    case 1: vif::transfer(1, data, qwc); break;
@@ -622,7 +741,7 @@ index 50c5f37..561e200 100644
      case 2: gif::transfer(3, data, qwc); break;
      case 9:
          for (std::uint32_t i = 0; i < qwc; ++i)
-@@ -305,6 +322,66 @@ bool ipu_push(const std::uint8_t *qword) {
+@@ -305,6 +333,66 @@ bool ipu_push(const std::uint8_t *qword) {
      return true;
  }
  
@@ -710,6 +829,481 @@ index 4ceb9e7..759710b 100644
 +std::size_t ipu_push_n(const std::uint8_t *qwords, std::size_t n);
  
  }
+diff --git a/runtime/src/gs/queue.cpp b/runtime/src/gs/queue.cpp
+index 316ff9c..79e9cd0 100644
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <climits>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #ifdef __EMSCRIPTEN__
+@@ -17,6 +18,35 @@
+ #include <chrono>
+ #include <thread>
+ #endif
++#if defined(__SWITCH__)
++#include <switch.h>
++// NX-2026-11-28-EE: see switch/source/coregs_nx.cpp.
++extern "C" {
++extern int gt4_queue_spin_us;
++extern unsigned long long gt4_queue_spin_hits[2], gt4_queue_spin_sleeps[2];
++extern int gt4_ring_zva_now;  // NX-2026-11-29-EY: switch/source/coregs_nx.cpp (gt4_ring_zva)
++// NX-2026-12-01-FI: repeated payloads (see "Repeated payloads" below); switch/source/coregs_nx.cpp.
++extern int gt4_ring_dedupe_now;
++extern unsigned long long gt4_ring_dedupe_bytes[4];  // replayed, stored, hashed and sent plain, not hashed
++// NX-2026-12-01-FL: payloads sent by reference (see "By reference" below); switch/source/coregs_nx.cpp.
++extern int gt4_ring_byref;
++extern unsigned long long gt4_ring_byref_stats[3];  // bytes sent by reference, references found equal, found changed
++}
++#endif
++
++// NX-2026-12-01-FI: the "Repeated payloads" code below is built on the Switch and in its PC test
++// (tools/emu-debug/ring_dedupe_test.cpp defines GT4_RING_DEDUPE_TEST and the three variables).
++#if (defined(__SWITCH__) && defined(__aarch64__)) || defined(GT4_RING_DEDUPE_TEST)
++#define GT4_RING_DEDUPE 1
++#endif
++#if defined(GT4_RING_DEDUPE_TEST)
++extern "C" {
++extern int gt4_ring_dedupe_now;
++extern unsigned long long gt4_ring_dedupe_bytes[4];
++extern int gt4_ring_byref;
++extern unsigned long long gt4_ring_byref_stats[3];
++}
++#endif
+ 
+ namespace ps2::gs::queue {
+ 
+@@ -24,7 +54,258 @@ namespace {
+ 
+ constexpr std::uint64_t align16(std::uint64_t n) { return (n + 15) & ~15ull; }
+ 
++// NX-2026-11-29-EY: position in the ring. The rings are a power of two in size (32 MiB), so a
++// mask; Ring::post divided twice per packet before.
++inline std::uint64_t ring_pos(std::uint64_t at, std::uint64_t capacity) {
++    return (capacity & (capacity - 1)) == 0 ? at & (capacity - 1) : at % capacity;
++}
++
++#if defined(__SWITCH__) && defined(__aarch64__)
++// NX-2026-11-29-EY: payload copy into the ring. The 32 MiB ring is never in the cache, so every
++// line the copy writes was first read from memory (run EW, the heaviest GT mode menu screen:
++// memcpy 8.9% of the main thread, and 5.4% more in the release store after it, waiting for those
++// writes). `dc zva` makes a whole line zero in the cache without reading it, and the copy then
++// writes into it. Only lines that lie wholly inside the payload are treated so; the ends are
++// plain copies. Used while gt4_ring_zva_now is 1 and the processor allows it (DCZID_EL0.DZP clear,
++// 64-byte blocks).
++unsigned zva_block() {
++    static const unsigned block = [] {
++        std::uint64_t id;
++        __asm__ volatile("mrs %0, dczid_el0" : "=r"(id));
++        return (id & 16u) ? 0u : (4u << (id & 15u));
++    }();
++    return block;
++}
++
++void copy_payload(std::uint8_t *dst, const void *src, std::uint32_t bytes) {
++    if (bytes < 512u || !__atomic_load_n(&gt4_ring_zva_now, __ATOMIC_RELAXED) || zva_block() != 64u) {
++        std::memcpy(dst, src, bytes);
++        return;
++    }
++    const auto *s = static_cast<const std::uint8_t *>(src);
++    std::uint8_t *const end = dst + bytes;
++    std::uint8_t *const first = reinterpret_cast<std::uint8_t *>((reinterpret_cast<std::uintptr_t>(dst) + 63u) & ~std::uintptr_t{63});
++    std::uint8_t *const last = reinterpret_cast<std::uint8_t *>(reinterpret_cast<std::uintptr_t>(end) & ~std::uintptr_t{63});
++    const std::size_t lead = static_cast<std::size_t>(first - dst);
++    std::memcpy(dst, s, lead);
++    s += lead;
++    for (std::uint8_t *p = first; p < last; p += 64, s += 64) {
++        __asm__ volatile("dc zva, %0" : : "r"(p) : "memory");
++        std::memcpy(p, s, 64);
++    }
++    std::memcpy(last, s, static_cast<std::size_t>(end - last));
++}
++#else
++inline void copy_payload(std::uint8_t *dst, const void *src, std::uint32_t bytes) { std::memcpy(dst, src, bytes); }
++#endif
++
+ Ring g_render, g_vu;
++
++#if defined(GT4_RING_DEDUPE)
++// NX-2026-12-01-FI: Repeated payloads on the VU ring.
++//
++// In the GT mode menus the game sends the same picture data to the GS every frame: about 2.9 MiB
++// of GIF/VIF data a frame on the heaviest screen, all of it equal to the frame before (run FC: 94
++// textures checked again per frame, none decoded or uploaded again). Copying it into this ring is
++// the largest single cost of the main thread there after the game's own code (memcpy 8.9% and
++// the wait for those writes 5.4%, run EW), and the main thread limits those screens.
++//
++// A payload of kDedupeMin bytes or more is hashed (128 bits: four CRC-32C sums over interleaved
++// 8-byte words plus the length; the hash reads the data once and writes nothing). The producer
++// keeps, per source address and length, the hash it saw last. The second time the same bytes
++// come from the same place the packet goes out in full with a place in an arena (a "store"):
++// the consumer copies the payload there when it takes the packet. From the third time on only
++// that place is sent (a "replay", 32 bytes in the ring) and the consumer hands its handler the
++// bytes kept in the arena. The handler sees the same type, arguments, length and bytes as
++// before; nothing after the ring changes.
++//
++// The arena is a log: places are given out one after another and the oldest are given up when
++// the log comes round (the producer forgets them before it reuses the bytes, and the packets are
++// taken in order, so a replay is always read before a later store can overwrite it). Only the
++// consumer reads or writes the arena's bytes. A source whose bytes keep changing is hashed less
++// and less often (every 2, 4, ... 64th time), so data that never repeats pays little.
++//
++// Two different payloads with one hash would replay the wrong bytes: 128 bits make that a matter
++// of 2^-128 per comparison. `ringdedupe.off` turns it off (gt4_ring_dedupe, coregs_nx.cpp).
++constexpr std::uint32_t kDedupeMin = 2048;
++constexpr std::uint32_t kArenaBytes = 24u << 20;
++constexpr std::uint32_t kFormStore = 0x40000000u, kFormReplay = 0x80000000u, kFormMask = 0xC0000000u;
++// NX-2026-12-01-FL: By reference.
++//
++// Run FJ (fixed bench scene, heaviest GT mode menu screen): replays alone did not make the main thread
++// faster. Hashing 1.5 MiB a frame reads the same cold guest memory the copy read, and those reads are the
++// cost. So a source that has replayed kTrustAfter times in a row is no longer read by the producer at
++// all: the packet (form kFormRef) carries the source address and the hash the bytes had, 48 bytes in the
++// ring, and the consumer, a thread with idle time on those screens, hashes the source itself when it
++// takes the packet. Equal: it hands on the bytes kept in the arena, as for a replay. Changed: it copies
++// the source into the arena place first, hands that on, and raises g_dd_revoke, after which every source
++// has to replay kTrustAfter times again before it is trusted.
++//
++// What this gives up (owner accepted, 2026-12-01): the consumer reads the source later than the game sent
++// it. If the game rewrites a buffer it has sent unchanged for kTrustAfter sends, before the consumer has
++// taken the packet, the GS gets the new bytes for that one send, or a mix of old and new. `changed` in
++// the `[ring-byref]` log line counts every time a reference was found changed. `ringbyref.off` turns the
++// form off (gt4_ring_byref, coregs_nx.cpp); the replays above stay.
++constexpr std::uint32_t kFormRef = 0xC0000000u;
++constexpr std::uint8_t kTrustAfter = 8;
++std::atomic<std::uint32_t> g_dd_revoke{0};
++constexpr std::uint32_t kEntries = 4096;
++
++struct DedupeEntry {
++    const void *source = nullptr;
++    std::uint32_t bytes = 0;
++    std::uint64_t h0 = 0, h1 = 0;
++    std::uint32_t place = 0;      // offset in the arena while `alloc` is not 0
++    std::uint64_t alloc = 0;      // serial of the allocation, 0 = none
++    std::uint8_t misses = 0;      // times in a row the bytes had changed
++    std::uint8_t streak = 0;      // replays in a row (NX-2026-12-01-FL, see "By reference")
++    std::uint32_t trust_gen = 0;  // g_dd_revoke when the streak reached kTrustAfter
++    std::uint32_t skip = 0;       // posts left before the next hash
++};
++struct DedupeAlloc {
++    std::uint32_t offset, bytes, entry;
++    std::uint64_t serial;
++};
++
++DedupeEntry g_dd_entries[kEntries];
++DedupeAlloc g_dd_log[4096];
++std::uint32_t g_dd_first = 0, g_dd_count = 0;  // live allocations, oldest first (ring of g_dd_log)
++std::uint32_t g_dd_cursor = 0;
++std::uint64_t g_dd_serial = 0;
++std::uint8_t *g_dd_arena = nullptr;  // allocated by the producer on first use; bytes touched by the consumer only
++bool g_dd_failed = false;
++// Consumer side: the form of the packet peek() returned last, for pop().
++std::uint32_t g_dd_peek_form = 0;
++std::uint64_t g_dd_peek_tail = ~0ull;
++
++#if !defined(__aarch64__)
++// PC test only: stand-ins for the CRC-32C instructions (any well-mixing sum serves the test).
++inline std::uint32_t __builtin_aarch64_crc32cx(std::uint32_t s, std::uint64_t w) {
++    // Every bit of w must reach the result (a first version let changes in the top bits of a
++    // word through unseen, and the test caught it as stale replays).
++    std::uint64_t x = (s + w) * 0x9E3779B97F4A7C15ull;
++    x ^= x >> 32;
++    x *= 0xC2B2AE3D27D4EB4Full;
++    return static_cast<std::uint32_t>(x >> 32);
++}
++inline std::uint32_t __builtin_aarch64_crc32cb(std::uint32_t s, std::uint8_t w) { return __builtin_aarch64_crc32cx(s, w); }
++#endif
++void dedupe_hash(const void *data, std::uint32_t bytes, std::uint64_t &h0, std::uint64_t &h1) {
++    const auto *p = static_cast<const std::uint8_t *>(data);
++    std::uint32_t a = 0x9E3779B9u, b = 0x85EBCA6Bu, c = 0xC2B2AE35u, d = 0x27D4EB2Fu;
++    std::uint32_t n = bytes;
++    for (; n >= 32; n -= 32, p += 32) {
++        std::uint64_t w[4];
++        std::memcpy(w, p, 32);
++        a = __builtin_aarch64_crc32cx(a, w[0]);
++        b = __builtin_aarch64_crc32cx(b, w[1]);
++        c = __builtin_aarch64_crc32cx(c, w[2]);
++        d = __builtin_aarch64_crc32cx(d, w[3]);
++    }
++    for (; n >= 8; n -= 8, p += 8) {
++        std::uint64_t w;
++        std::memcpy(&w, p, 8);
++        a = __builtin_aarch64_crc32cx(a, w);
++    }
++    for (; n; --n, ++p) b = __builtin_aarch64_crc32cb(b, *p);
++    h0 = (static_cast<std::uint64_t>(a) << 32) | b;
++    h1 = (static_cast<std::uint64_t>(c) << 32) | d;
++    h1 ^= static_cast<std::uint64_t>(bytes) * 0x9E3779B97F4A7C15ull;
++}
++
++void dedupe_evict_front() {
++    const DedupeAlloc &x = g_dd_log[g_dd_first];
++    DedupeEntry &e = g_dd_entries[x.entry];
++    if (e.alloc == x.serial) e.alloc = 0;
++    g_dd_first = (g_dd_first + 1u) % 4096u;
++    --g_dd_count;
++}
++
++// A place for `bytes` in the arena; older places that lie there are given up.
++std::uint32_t dedupe_place(std::uint32_t bytes, std::uint32_t entry) {
++    const std::uint32_t size = (bytes + 63u) & ~63u;
++    if (g_dd_cursor + size > kArenaBytes) {
++        while (g_dd_count && g_dd_log[g_dd_first].offset >= g_dd_cursor) dedupe_evict_front();
++        g_dd_cursor = 0;
++    }
++    while (g_dd_count && g_dd_log[g_dd_first].offset >= g_dd_cursor && g_dd_log[g_dd_first].offset < g_dd_cursor + size) dedupe_evict_front();
++    if (g_dd_count == 4096u) dedupe_evict_front();
++    const std::uint32_t offset = g_dd_cursor;
++    g_dd_cursor += size;
++    g_dd_log[(g_dd_first + g_dd_count) % 4096u] = DedupeAlloc{offset, bytes, entry, ++g_dd_serial};
++    ++g_dd_count;
++    return offset;
++}
++
++// Producer: 0 = send in full, kFormStore or kFormReplay with `place` set, kFormRef with `place` and `ref_hash` set.
++std::uint32_t dedupe_form(const void *data, std::uint32_t bytes, std::uint32_t &place, std::uint64_t ref_hash[2]) {
++    if (bytes > kArenaBytes / 4u || g_dd_failed) return 0;
++    if (!g_dd_arena) {
++        g_dd_arena = static_cast<std::uint8_t *>(std::malloc(kArenaBytes));
++        if (!g_dd_arena) {
++            g_dd_failed = true;
++            return 0;
++        }
++    }
++    const std::uint64_t key = (reinterpret_cast<std::uintptr_t>(data) >> 4) * 0x9E3779B97F4A7C15ull + bytes * 0xC2B2AE3D27D4EB4Full;
++    const std::uint32_t index = static_cast<std::uint32_t>(key >> 40) % kEntries;
++    DedupeEntry &e = g_dd_entries[index];
++    if (e.source != data || e.bytes != bytes) {
++        e = DedupeEntry{};
++        e.source = data;
++        e.bytes = bytes;
++        dedupe_hash(data, bytes, e.h0, e.h1);
++        gt4_ring_dedupe_bytes[2] += bytes;
++        return 0;
++    }
++    if (e.skip) {
++        --e.skip;
++        gt4_ring_dedupe_bytes[3] += bytes;
++        return 0;
++    }
++    // NX-2026-12-01-FL: a trusted source is not read here (see "By reference").
++    if (e.alloc && e.streak >= kTrustAfter && gt4_ring_byref) {
++        if (e.trust_gen == g_dd_revoke.load(std::memory_order_relaxed)) {
++            place = e.place;
++            ref_hash[0] = e.h0;
++            ref_hash[1] = e.h1;
++            gt4_ring_byref_stats[0] += bytes;
++            return kFormRef;
++        }
++        e.streak = 0;  // a reference was found changed since: prove it again
++    }
++    std::uint64_t h0, h1;
++    dedupe_hash(data, bytes, h0, h1);
++    if (h0 != e.h0 || h1 != e.h1) {
++        e.h0 = h0;
++        e.h1 = h1;
++        e.alloc = 0;
++        e.streak = 0;
++        if (e.misses < 7) ++e.misses;
++        e.skip = e.misses >= 2 ? (1u << (e.misses - 1u)) - 1u : 0u;
++        gt4_ring_dedupe_bytes[2] += bytes;
++        return 0;
++    }
++    e.misses = 0;
++    if (e.alloc) {
++        place = e.place;
++        gt4_ring_dedupe_bytes[0] += bytes;
++        if (e.streak < kTrustAfter && ++e.streak == kTrustAfter) e.trust_gen = g_dd_revoke.load(std::memory_order_relaxed);
++        return kFormReplay;
++    }
++    e.streak = 0;
++    e.place = place = dedupe_place(bytes, index);
++    e.alloc = g_dd_serial;
++    gt4_ring_dedupe_bytes[1] += bytes;
++    return kFormStore;
++}
++#endif
++// NX-2026-11-29-EZ: the producer's last view of each ring's tail_ ([0] render, [1] VU). Ring::post
++// tests the room against it and reads tail_ and freed_ (written by the consumer on every packet,
++// so their cache lines move between the cores each time) only when it says the ring is full. The
++// tail only grows, so an old view gives less room, never more. Run EY: those two loads at the start
++// of Ring::post were about 1% of the main thread on the heaviest GT mode menu screen.
++std::atomic<std::uint64_t> g_tail_seen[2] = {0, 0};
+ thread_local Role g_role = Role::Emulation;
+ 
+ #if defined(__linux__) && !defined(__EMSCRIPTEN__)
+@@ -85,13 +366,33 @@ void Ring::start(std::size_t capacity) {
+ }
+ 
+ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) {
++#if defined(GT4_RING_DEDUPE)
++    // NX-2026-12-01-FI: see "Repeated payloads". A store carries 16 bytes (the place) before the
++    // payload, a replay those 16 bytes alone; header.bytes is the payload's length in every form.
++    // NX-2026-12-01-FL: a reference carries 32 more bytes instead of the payload: source address and hash.
++    std::uint32_t form = 0, place = 0;
++    std::uint64_t ref_hash[2] = {0, 0};
++    if (bytes >= kDedupeMin && this == &g_vu && __atomic_load_n(&gt4_ring_dedupe_now, __ATOMIC_RELAXED)) form = dedupe_form(data, bytes, place, ref_hash);
++    const std::uint64_t need = sizeof(Header) + (form ? 16u : 0u) + (form == kFormReplay ? 0u : form == kFormRef ? 32u : align16(bytes));
++#else
+     const std::uint64_t need = sizeof(Header) + align16(bytes);
++#endif
+     std::uint64_t head = head_.load(std::memory_order_relaxed);
++    std::atomic<std::uint64_t> &tail_seen = g_tail_seen[this == &g_vu ? 1 : 0];  // NX-2026-11-29-EZ
+     for (;;) {
+-        const std::uint64_t pos = head % capacity_;
++        const std::uint64_t pos = ring_pos(head, capacity_);  // NX-2026-11-29-EY: was head % capacity_
+         const std::uint64_t pad = pos + need > capacity_ ? capacity_ - pos : 0;
+-        const std::uint32_t seen = freed_.load(std::memory_order_acquire);
+-        if (head + pad + need - tail_.load(std::memory_order_acquire) <= capacity_) {
++        // NX-2026-11-29-EZ: first against the last view of the tail (see g_tail_seen); only
++        // without room there are freed_ and tail_ read, as before.
++        std::uint32_t seen = 0;
++        bool room = head + pad + need - tail_seen.load(std::memory_order_relaxed) <= capacity_;
++        if (!room) {
++            seen = freed_.load(std::memory_order_acquire);
++            const std::uint64_t tail = tail_.load(std::memory_order_acquire);
++            tail_seen.store(tail, std::memory_order_relaxed);
++            room = head + pad + need - tail <= capacity_;
++        }
++        if (room) {
+             if (pad) {
+                 const Header wrap{kWrap, 0, 0, 0};
+                 std::memcpy(buffer_.get() + pos, &wrap, sizeof wrap);
+@@ -102,13 +403,37 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
+         producer_waiting_.store(1);
+         if (head + pad + need - tail_.load() > capacity_) wait(freed_, seen);
+     }
+-    std::uint8_t *at = buffer_.get() + head % capacity_;
++    std::uint8_t *at = buffer_.get() + ring_pos(head, capacity_);  // NX-2026-11-29-EY: was head % capacity_
++#if defined(GT4_RING_DEDUPE)
++    const Header h{static_cast<std::uint32_t>(type) | form, bytes, arg0, arg1};
++    std::memcpy(at, &h, sizeof h);
++    if (form) {
++        const std::uint32_t prefix[4] = {place, 0u, 0u, 0u};
++        std::memcpy(at + sizeof h, prefix, 16);
++        if (form == kFormStore) copy_payload(at + sizeof h + 16, data, bytes);
++        if (form == kFormRef) {
++            const std::uint64_t ref[4] = {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)), ref_hash[0], ref_hash[1], 0u};
++            std::memcpy(at + sizeof h + 16, ref, 32);
++        }
++    } else if (bytes) {
++        copy_payload(at + sizeof h, data, bytes);
++    }
++#else
+     const Header h{type, bytes, arg0, arg1};
+     std::memcpy(at, &h, sizeof h);
+-    if (bytes) std::memcpy(at + sizeof h, data, bytes);
++    if (bytes) copy_payload(at + sizeof h, data, bytes);  // NX-2026-11-29-EY: was std::memcpy
++#endif
+     head_.store(head + need, std::memory_order_release);
++#if defined(__SWITCH__)
++    // NX-2026-11-29-EV: posted_ is the word a consumer waits on with a futex; the Switch build has
++    // none (wait_for_work below looks for work, then sleeps, and never reads posted_), so nothing
++    // waits on it. The read-modify-writes per packet still took the cache line from the thread
++    // that polls this ring: run EU, GT mode menu, 6.3% of the main thread (the thread that limits
++    // the menu) in this fetch_add. Ring::wake keeps its increment.
++#else
+     posted_.fetch_add(1);
+     if (consumer_waiting_.exchange(0)) notify(posted_);
++#endif
+ }
+ 
+ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
+@@ -119,6 +444,42 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
+         std::memcpy(&header, buffer_.get() + pos, sizeof header);
+         if (header.type != kWrap) {
+             payload = buffer_.get() + pos + sizeof header;
++#if defined(GT4_RING_DEDUPE)
++            // NX-2026-12-01-FI: see "Repeated payloads".
++            if (this == &g_vu) {
++                const std::uint32_t form = header.type & kFormMask;
++                if (form) {
++                    std::uint32_t place;
++                    std::memcpy(&place, payload, 4);
++                    if (form == kFormStore) {
++                        payload += 16;
++                        if (g_dd_peek_tail != tail) std::memcpy(g_dd_arena + place, payload, header.bytes);
++                    } else if (form == kFormRef) {
++                        // NX-2026-12-01-FL: see "By reference". Checked once per packet.
++                        if (g_dd_peek_tail != tail) {
++                            std::uint64_t ref[4];
++                            std::memcpy(ref, payload + 16, 32);
++                            const void *source = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(ref[0]));
++                            std::uint64_t h0, h1;
++                            dedupe_hash(source, header.bytes, h0, h1);
++                            if (h0 == ref[1] && h1 == ref[2]) {
++                                ++gt4_ring_byref_stats[1];
++                            } else {
++                                std::memcpy(g_dd_arena + place, source, header.bytes);
++                                g_dd_revoke.fetch_add(1, std::memory_order_relaxed);
++                                ++gt4_ring_byref_stats[2];
++                            }
++                        }
++                        payload = g_dd_arena + place;
++                    } else {
++                        payload = g_dd_arena + place;
++                    }
++                    header.type &= ~kFormMask;
++                }
++                g_dd_peek_form = form;
++                g_dd_peek_tail = tail;
++            }
++#endif
+             return true;
+         }
+         tail += capacity_ - pos;
+@@ -128,6 +489,19 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
+ }
+ 
+ void Ring::pop(const Header &header) {
++#if defined(GT4_RING_DEDUPE)
++    // NX-2026-12-01-FI: the packet's size in the ring depends on its form (see "Repeated payloads").
++    if (this == &g_vu && g_dd_peek_form) {
++        const std::uint64_t size = sizeof(Header) + 16u + (g_dd_peek_form == kFormReplay ? 0u : g_dd_peek_form == kFormRef ? 32u : align16(header.bytes));
++        g_dd_peek_form = 0;
++        g_dd_peek_tail = ~0ull;
++        tail_.store(tail_.load(std::memory_order_relaxed) + size, std::memory_order_release);
++        freed_.fetch_add(1);
++        if (producer_waiting_.exchange(0)) notify(freed_);
++        return;
++    }
++    if (this == &g_vu) g_dd_peek_tail = ~0ull;
++#endif
+     tail_.store(tail_.load(std::memory_order_relaxed) + sizeof(Header) + align16(header.bytes), std::memory_order_release);
+     freed_.fetch_add(1);
+     if (producer_waiting_.exchange(0)) notify(freed_);
+@@ -152,6 +526,27 @@ void Ring::wait_for_work(int timeout_ms) {
+     futex_wait(posted_, seen, timeout_ms);
+ #else
+     (void)seen;
++#if defined(__SWITCH__)
++    // NX-2026-11-28-EE: this build has no futex, so an empty queue meant a fixed sleep of one
++    // millisecond, whatever arrived in the meantime. The VU thread (the only user on the
++    // Switch) has a core of its own: it looks for new work for gt4_queue_spin_us microseconds
++    // first.
++    if (gt4_queue_spin_us > 0) {
++        const std::uint64_t spin_from = armGetSystemTick();
++        const std::uint64_t spin_ticks = armNsToTicks(static_cast<std::uint64_t>(gt4_queue_spin_us) * 1000ull);
++        bool work = false;
++        while (!(work = head_.load(std::memory_order_acquire) != tail_.load(std::memory_order_relaxed)) &&
++               armGetSystemTick() - spin_from < spin_ticks) {
++            __asm__ volatile("yield");
++        }
++        if (work) {
++            ++gt4_queue_spin_hits[1];
++            consumer_waiting_.store(0);
++            return;
++        }
++        ++gt4_queue_spin_sleeps[1];
++    }
++#endif
+     std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeout_ms, 1)));
+ #endif
+ }
 diff --git a/runtime/src/iop/cdvd.cpp b/runtime/src/iop/cdvd.cpp
 index 218cbda..e91069a 100644
 --- a/runtime/src/iop/cdvd.cpp
@@ -773,6 +1367,71 @@ index 218cbda..e91069a 100644
          finish_read();
      });
      register_hle_library("cdvdman", 0x0101);
+diff --git a/runtime/src/iop/kernel.cpp b/runtime/src/iop/kernel.cpp
+index a98698e..d3250fd 100644
+--- a/runtime/src/iop/kernel.cpp
++++ b/runtime/src/iop/kernel.cpp
+@@ -63,6 +63,12 @@ std::map<int, Module> g_modules;
+ int g_next_module = 1;
+ 
+ std::map<int, Thread> g_threads;
++// NX-2026-11-29-EW: the threads in id order as plain pointers (map nodes do not move), rebuilt
++// after a thread is added or removed; best_ready walked the map on every thread switch (same
++// change as the EE kernel, runtime/src/kernel.cpp).
++std::vector<Thread *> g_thread_list;
++bool g_thread_list_stale = true;
++void threads_changed() { g_thread_list_stale = true; }
+ int g_current = 0;
+ int g_next_thread = 1;
+ std::uint64_t g_order = 0;
+@@ -86,8 +92,14 @@ std::uint32_t g_exit_stub = 0;
+ std::set<std::pair<std::string, std::uint32_t>> g_missing_reported;
+ 
+ Thread *best_ready() {
++    if (g_thread_list_stale) {  // NX-2026-11-29-EW
++        g_thread_list.clear();
++        for (auto &[id, t] : g_threads) g_thread_list.push_back(&t);
++        g_thread_list_stale = false;
++    }
+     Thread *best = nullptr;
+-    for (auto &[id, t] : g_threads) {
++    for (Thread *tp : g_thread_list) {
++        Thread &t = *tp;
+         if (t.status != kReady && t.status != kRun) continue;
+         if (!best || t.priority < best->priority || (t.priority == best->priority && t.order < best->order)) best = &t;
+     }
+@@ -304,6 +316,7 @@ int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, s
+     t.attr = attr;
+     t.option = option;
+     g_threads[t.id] = t;
++    threads_changed();  // NX-2026-11-29-EW
+     if (g_trace_modules) std::fprintf(stderr, "[iop] thread %d entry 0x%08X prio %d\n", t.id, entry, priority);
+     return t.id;
+ }
+@@ -313,6 +326,7 @@ bool delete_thread(int id) {
+     if (it == g_threads.end() || it->second.status != kDormant || id == g_current) return false;
+     if (it->second.stack) free(it->second.stack);
+     g_threads.erase(it);
++    threads_changed();  // NX-2026-11-29-EW
+     return true;
+ }
+ 
+@@ -525,6 +539,7 @@ void boot() {
+     g_hle_modules.clear();
+     g_modules.clear();
+     g_threads.clear();
++    threads_changed();  // NX-2026-11-29-EW
+     g_used.clear();
+     while (!g_events.empty()) g_events.pop();
+     g_current = 0;
+@@ -748,6 +763,7 @@ void state(ps2::state::Stream &s) {
+         s.pod(t.message_out);
+         s.pod(t.suspended);
+     });
++    threads_changed();  // NX-2026-11-29-EW
+     s.map(g_modules, [&s](Module &m) {
+         s.pod(m.id);
+         s.str(m.name);
 diff --git a/runtime/src/ipu/ipu.cpp b/runtime/src/ipu/ipu.cpp
 index 4e5a1a1..1aa2dc6 100644
 --- a/runtime/src/ipu/ipu.cpp
@@ -963,10 +1622,72 @@ index 4e5a1a1..1aa2dc6 100644
      case 0x10002010u:
          if (v & kReset) {
 diff --git a/runtime/src/kernel.cpp b/runtime/src/kernel.cpp
-index a8a6b4d..0b5776f 100644
+index a8a6b4d..f289fb6 100644
 --- a/runtime/src/kernel.cpp
 +++ b/runtime/src/kernel.cpp
-@@ -430,7 +430,32 @@ void service(Cpu &c) {
+@@ -74,6 +74,13 @@ struct Alarm {
+ };
+ 
+ std::map<int, Thread> g_threads;
++// NX-2026-11-29-EW: the threads in id order as plain pointers (map nodes do not move), rebuilt
++// after a thread is added or removed. best_ready walked the map on every reschedule; the GT mode
++// menu changes a thread priority about 560 times a frame (ChangeThreadPriority, each one a
++// reschedule), and std::_Rb_tree_increment was 2.1% of the main thread (run EU).
++std::vector<Thread *> g_thread_list;
++bool g_thread_list_stale = true;
++void threads_changed() { g_thread_list_stale = true; }
+ std::map<int, Semaphore> g_semas;
+ std::vector<Handler> g_intc_handlers;
+ std::vector<Handler> g_dmac_handlers;
+@@ -116,8 +123,14 @@ void make_ready(Thread &t) {
+ }
+ 
+ Thread *best_ready() {
++    if (g_thread_list_stale) {  // NX-2026-11-29-EW
++        g_thread_list.clear();
++        for (auto &[id, t] : g_threads) g_thread_list.push_back(&t);
++        g_thread_list_stale = false;
++    }
+     Thread *best = nullptr;
+-    for (auto &[id, t] : g_threads) {
++    for (Thread *tp : g_thread_list) {
++        Thread &t = *tp;
+         if (t.status != kReady && t.status != kRun) continue;
+         if (!best || t.priority < best->priority || (t.priority == best->priority && t.order < best->order)) best = &t;
+     }
+@@ -283,6 +296,7 @@ int create_thread(Cpu &c) {
+     t.option = ld32(p + 32);
+     t.heap = current() ? current()->heap : 0;
+     g_threads[t.id] = t;
++    threads_changed();  // NX-2026-11-29-EW
+     if (g_options.trace_threads)
+         std::fprintf(stderr, "[thread] create %d entry 0x%08X stack 0x%08X+0x%X prio %d\n", t.id, t.entry, t.stack, t.stack_size, t.priority);
+     return t.id;
+@@ -306,6 +320,7 @@ void exit_current(Cpu &c, bool remove) {
+     t->status = kDormant;
+     if (remove) {
+         g_threads.erase(t->id);
++        threads_changed();  // NX-2026-11-29-EW
+         g_current = 0;
+     }
+     reschedule(c);
+@@ -372,6 +387,7 @@ const char *syscall_name(std::uint32_t n);
+ 
+ void reset() {
+     g_threads.clear();
++    threads_changed();  // NX-2026-11-29-EW
+     g_semas.clear();
+     g_intc_handlers.clear();
+     g_dmac_handlers.clear();
+@@ -394,6 +410,7 @@ void start_main_thread(std::uint32_t entry, std::uint32_t gp, std::uint32_t argc
+     t.entry = entry;
+     t.gp = gp;
+     g_threads[t.id] = t;
++    threads_changed();  // NX-2026-11-29-EW
+     g_current = t.id;
+     Cpu &c = g_cpu;
+     std::memset(&c, 0, sizeof c);
+@@ -430,7 +447,32 @@ void service(Cpu &c) {
      c.pc &= ~kUnwind;
  }
  
@@ -999,7 +1720,7 @@ index a8a6b4d..0b5776f 100644
      if (!g_vsync_flag) return;
      st32(g_vsync_flag, 1);
      if (g_vsync_data) st64(g_vsync_data, hw::gs_csr());
-@@ -467,6 +492,7 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
+@@ -467,6 +509,7 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
              return;
          }
      }
@@ -1007,6 +1728,23 @@ index a8a6b4d..0b5776f 100644
      if (g_options.trace_syscalls)
          std::fprintf(stderr, "[sys] %s(0x%02X) %08X %08X %08X %08X from 0x%08X thread %d\n",
                       syscall_name(n), n, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), pc, g_current);
+@@ -492,7 +535,7 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
+     }
+     case 0x19: case 0x1F: case 0xFD: case 0xFF: g_alarms.erase(static_cast<int>(arg(c, 0))); ret(c, 0); break;
+     case 0x20: ret(c, create_thread(c)); break;
+-    case 0x21: g_threads.erase(static_cast<int>(arg(c, 0))); ret(c, 0); break;
++    case 0x21: g_threads.erase(static_cast<int>(arg(c, 0))); threads_changed(); ret(c, 0); break;  // NX-2026-11-29-EW: threads_changed
+     case 0x22: {
+         Thread *t = thread(static_cast<int>(arg(c, 0)));
+         if (!t) { ret(c, -1); break; }
+@@ -843,6 +886,7 @@ void state(ps2::state::Stream &s) {
+     s.tag("eekern");
+     if (s.saving() && (g_in_handler || !g_guest_calls.empty())) throw std::runtime_error("the EE is inside an interrupt handler");
+     s.map(g_threads);
++    threads_changed();  // NX-2026-11-29-EW
+     s.map(g_semas, [&s](Semaphore &v) {
+         s.pod(v.count);
+         s.pod(v.max);
 diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
 index 7d3e198..dc834b1 100644
 --- a/runtime/src/memory.cpp

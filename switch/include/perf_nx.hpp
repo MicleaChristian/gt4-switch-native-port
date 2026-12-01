@@ -93,5 +93,9 @@ void note_gs_thread_busy(std::uint64_t ticks);
 // the program turns it off. A thread calls prof_register itself, once.
 void prof_register(const char *name);
 void prof_start();
+// NX-2026-11-29-EW: writes the counts of the window still open (since the last 15-second dump)
+// when the game ends, so a short run still logs its last screen (run EV: the menu window of a
+// 19-second run was never written). Waits at most half a second for the sampler thread.
+void prof_final_dump();
 
 } // namespace gt4::perf

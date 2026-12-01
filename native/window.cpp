@@ -30,6 +30,9 @@
 #include "shape_observer_adapter.hpp"
 #include <array>
 #endif
+#ifdef GT4_MAP_LOG
+#include "map_log.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -387,8 +390,32 @@ void set_fullscreen(bool enabled) {
                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
+#ifdef GT4_MAP_LOG
+// P1 step 0: the window title shows the current map screen label while the map log records (GT4_MAP_LOG).
+void show_map_title() {
+  if (!game_window || !gt4::map_log::enabled())
+    return;
+  const std::string title = gt4::map_log::title();
+  const int length = MultiByteToWideChar(CP_UTF8, 0, title.c_str(), static_cast<int>(title.size()), nullptr, 0);
+  std::wstring wide(static_cast<std::size_t>(length > 0 ? length : 0), L'\0');
+  if (length > 0)
+    MultiByteToWideChar(CP_UTF8, 0, title.c_str(), static_cast<int>(title.size()), wide.data(), length);
+  SetWindowTextW(game_window, wide.c_str());
+}
+#endif
+
 LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM first,
                                   LPARAM second) {
+#ifdef GT4_MAP_LOG
+  // P1 step 0: F5 marks the next screen label, F6 steps back one (auto-repeat ignored).
+  if (gt4::map_log::enabled() && message == WM_KEYDOWN && (first == VK_F5 || first == VK_F6)) {
+    if ((second & (1ll << 30)) == 0) {
+      gt4::map_log::mark(first == VK_F5 ? 1 : -1);
+      show_map_title();
+    }
+    return 0;
+  }
+#endif
   if (input_recorder.active() && message == WM_KEYDOWN && first == VK_F9) {
     const std::uint64_t changes = input_recorder.finish(input_vblank);
     std::fprintf(stderr, "[input] recording ended by F9 at VBlank %llu, %llu changes; closing the game\n",
@@ -664,6 +691,11 @@ void on_vblank() {
   release_frame();
   ++input_vblank;
   if (input_vblank == 1) start_window_watch();  // TASK-145 diagnostics, GT4_WINDOW_WATCH=1 only
+#ifdef GT4_MAP_LOG
+  if (gt4::map_log::enabled()) {
+    if (gt4::map_log::on_vblank() || input_vblank == 1) show_map_title();
+  }
+#endif
   note_frame_skip_vblank();
   GT4_PERF_SCOPE(gt4::perf::Category::host_vblank);
   if (!pump_messages())
@@ -905,6 +937,9 @@ int run_window(const std::function<int()> &emulate) {
   controller = &input;
   const auto cleanup = [&]() {
     stop_window_watch();
+#ifdef GT4_MAP_LOG
+    gt4::map_log::finish();
+#endif
     input_recorder.finish(input_vblank);
     gt4::achievements::shutdown();
 #ifdef GT4_PERF_PROBE
@@ -932,6 +967,10 @@ int run_window(const std::function<int()> &emulate) {
     game_window = nullptr;
   };
   try {
+#ifdef GT4_MAP_LOG
+    // P1 step 0: on only when GT4_MAP_LOG names an output file; before the guest runs, so the hooks see a fixed switch.
+    gt4::map_log::start_from_environment();
+#endif
     force_480p_enabled = gt4::display::parse_force_480p(std::getenv("GT4_FORCE_480P"));
     force_480p_state = {};
     if (force_480p_enabled)

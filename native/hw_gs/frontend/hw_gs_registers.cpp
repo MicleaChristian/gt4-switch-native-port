@@ -64,6 +64,13 @@ bool RegisterFile::ZbufUsesColourLayout(int context) const {
 // null everywhere else.
 extern "C" {
 void (*gt4_gs_native_marker_hook)(std::uint64_t data) = nullptr;
+// NX-2026-12-01-FT: strips the renderer transforms itself (hw_strip3d.hpp). A NOP write with the strip signature
+// names a record; this hook returns it (a gt4::strip3d::Record) or null. gt4_gs_strip_gpu = 1 lets the front end
+// hand such records to the renderer as they are; otherwise it transforms them itself. Null and 0 everywhere but
+// on the Switch.
+const void *(*gt4_gs_strip_fetch_hook)(std::uint32_t number) = nullptr;
+int gt4_gs_strip_gpu = 0;
+unsigned long long gt4_gs_strip_counts[4] = {0, 0, 0, 0};  // records drawn by the renderer, by the front end, batches, dropped
 }
 
 RegisterWriteResult RegisterFile::Write(uint8_t address, uint64_t data, CounterSet& counters) {

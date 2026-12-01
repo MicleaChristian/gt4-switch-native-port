@@ -40,7 +40,7 @@ COREGS_OBJS := \
   $(BUILD)/hw_batch.o $(BUILD)/hw_front_end.o \
   $(BUILD)/hw_gs_pixel.o $(BUILD)/hw_gs_display.o \
   $(BUILD)/coregs_nx.o $(BUILD)/race_display.o $(BUILD)/perf_nx.o $(BUILD)/input_recording.o $(BUILD)/census_nx.o \
-  $(BUILD)/pgl_native_nx.o
+  $(BUILD)/pgl_native_nx.o $(BUILD)/strip3d_nx.o
 
 # Switch headers included by patched donor sources, CoreGS and the app. Objects that miss one of these
 # keep stale slot numbers or struct layouts, so every runtime/CoreGS/app object depends on all of them.
@@ -65,6 +65,8 @@ $(BUILD)/gs_draw_vsh_dksh.hpp: $(DK_SHADERS)/gs_draw_vsh.glsl $(EMBED_DKSH) | $(
 	@python "$(EMBED_DKSH)" "$(UAM)" vert "$<" "$@"
 $(BUILD)/gs_draw_fsh_dksh.hpp: $(DK_SHADERS)/gs_draw_fsh.glsl $(EMBED_DKSH) | $(BUILD)
 	@python "$(EMBED_DKSH)" "$(UAM)" frag "$<" "$@"
+$(BUILD)/gs_strip_vsh_dksh.hpp: $(DK_SHADERS)/gs_strip_vsh.glsl $(EMBED_DKSH) | $(BUILD)
+	@python "$(EMBED_DKSH)" "$(UAM)" vert "$<" "$@"
 
 EE_UNITS := $(shell ls "$(EE_DIR_REL)"/*.cpp 2>/dev/null)
 EE_OBJS  := $(addprefix $(BUILD)/ee_,$(addsuffix .o,$(basename $(notdir $(EE_UNITS)))))
@@ -186,6 +188,9 @@ $(BUILD)/coregs_nx.o: source/coregs_nx.cpp | $(BUILD)
 $(BUILD)/pgl_native_nx.o: source/pgl_native_nx.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 
+$(BUILD)/strip3d_nx.o: source/strip3d_nx.cpp $(HW_GS)/frontend/hw_strip3d.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
+
 $(BUILD)/census_nx.o: source/census_nx.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 
@@ -203,7 +208,7 @@ $(BUILD)/hw_gs_backend_dk.o: $(HW_GS)/backend_dk/hw_gs_backend_dk.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
 $(BUILD)/dk_gpu.o: $(HW_GS)/backend_dk/dk_gpu.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"
-$(BUILD)/writeback_dk.o: $(HW_GS)/backend_dk/writeback_dk.cpp $(BUILD)/gs_draw_vsh_dksh.hpp $(BUILD)/gs_draw_fsh_dksh.hpp | $(BUILD)
+$(BUILD)/writeback_dk.o: $(HW_GS)/backend_dk/writeback_dk.cpp $(BUILD)/gs_draw_vsh_dksh.hpp $(BUILD)/gs_draw_fsh_dksh.hpp $(BUILD)/gs_strip_vsh_dksh.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -I"$(BUILD)" -c "$<" -o "$@"
 $(BUILD)/cpuref_memory.o: $(HW_GS)/cpuref/cpuref_memory.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS_RT) -c "$<" -o "$@"

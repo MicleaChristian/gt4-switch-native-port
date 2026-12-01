@@ -30,6 +30,7 @@
 
 #include "gs_draw_fsh_dksh.hpp"
 #include "gs_draw_vsh_dksh.hpp"
+#include "gs_strip_vsh_dksh.hpp"  // NX-2026-12-01-FT
 #endif
 
 // NX-2026-11-27-CT: movie pictures straight to a GPU texture.
@@ -470,6 +471,11 @@ unsigned long long gt4_gpu_eager_submits = 0; // lists sent early, total
 int gt4_tr_state = 0;            // 0 waiting, 1 armed, 2 tracing, 3 done
 int gt4_tr_on = 0;               // NX-2026-11-28-DS: the trace runs only with `gstrace.on` (it stalls the game for a moment)
 unsigned gt4_tr_narrow = 0, gt4_tr_lines = 0;
+// NX-2026-12-01-FX: depth trace of one guest frame, `[zt]` lines, for the cars seen through walls in a race.
+// With `ztrace.on`, pressing both sticks arms it (1); the next whole frame is traced (2), then it is idle again
+// (0), at most four times a run. One line per batch: what it tests and writes, where, and the range of its Z.
+int gt4_zt_state = 0;
+unsigned gt4_zt_lines = 0, gt4_zt_frames = 0;
 // NX-2026-11-28-DS: see write_trims_dirty. 0 with `dirtytrim.off`.
 int gt4_dirty_trim = 1;
 // NX-2026-11-28-DV: early read-back of narrow targets, see prefetch_narrow. 0 with `rbearly.off`.
@@ -869,7 +875,12 @@ DepthUse depth_use(const hwgs::ContextRegs &ctx) {
   const uint32_t ztst = hwgs::test::Ztst(ctx.test);
   d.never = zte && ztst == kZtstNever;
   d.test = zte && ztst != kZtstAlways && ztst != kZtstNever;
-  d.write = hwgs::zbuf::Zmsk(ctx.zbuf) == 0;
+  // NX-2026-12-01-FY: no depth write with the depth test switched off (ZTE = 0), as the reference pixel code has
+  // it (native/hw_gs/pixel/hw_gs_pixel.cpp: depth is written only with ZTE set and ZMSK clear). Until this build
+  // ZMSK alone decided. Run FX, race: after the scenery the game clears the frame's alpha with a full-screen
+  // sprite, TEST = 0, ZMSK = 0, Z = 0; that sprite wrote Z = 0 over the whole depth buffer, and the cars, drawn
+  // next, passed the depth test everywhere: cars seen through walls and scenery.
+  d.write = zte && hwgs::zbuf::Zmsk(ctx.zbuf) == 0;
   return d;
 }
 
@@ -1488,6 +1499,28 @@ static_assert(kImageDescriptors * sizeof(DkImageDescriptor) + DK_SAMPLER_DESCRIP
                   kSamplers * sizeof(DkSamplerDescriptor) <= kDescBytes,
               "descriptor memblock too small for kColourSlots");
 constexpr uint32_t kParamsBytes = DK_UNIFORM_BUF_ALIGNMENT;
+
+// NX-2026-12-01-FT: std140 layout of the Strip block of gs_strip_vsh.glsl.
+struct StripParams {
+  float matrix[16];
+  float limit[4];
+  float scale[4];
+  float offset[4];
+  float window[4];
+  float depth[4];
+  float misc[4];
+};
+constexpr uint32_t kStripParamsBytes = DK_UNIFORM_BUF_ALIGNMENT;
+static_assert(sizeof(StripParams) <= kStripParamsBytes);
+extern "C" {
+unsigned long long gt4_strip3d_backend[4] = {0, 0, 0, 0};  // batches, records, strips, vertices drawn
+int gt4_strip3d_flip = 0;    // 1 with `strip3d.flip`: the other winding is the front
+int gt4_strip3d_nocull = 0;  // 1 with `strip3d.nocull`: both sides drawn
+// NX-2026-12-01-FW: 1 = a Z buffer drawn as 24-bit and as 32-bit is one depth buffer (see draw_batch); 0 with
+// `zmerge.off`. Counters: batches with a 24-bit Z buffer, with a 32-bit one, and changes of format on one buffer.
+int gt4_z_merge = 1;
+unsigned long long gt4_z_merge_counts[3] = {0, 0, 0};
+}
 // NX-2026-11-27-AZ: operations per command list before the queue is drained: 4 MiB of command
 // memory / 2500 = 1.6 KiB per operation, several times what one draw records.
 constexpr uint32_t kMaxListOps = 2500u;
@@ -1987,6 +2020,9 @@ struct WritebackDk::State {
   DkMemBlock tex_mem = nullptr;
   DkMemBlock ubo_mem = nullptr;
   DkShader vshader{};
+  DkShader strip_vshader{};  // NX-2026-12-01-FT
+  DkMemBlock strip_ubo_mem = nullptr;
+  void *owned_strip_ubo = nullptr;
   DkShader fshader{};
   Surface colour[kColourSlots];
   int colour_active = 0; // slot bound for draws
@@ -2781,7 +2817,8 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   }
   uint32_t code_off = 0;
   if (!load_shader(s.code_mem, code_off, gs_draw_vsh_dksh_bytes, gs_draw_vsh_dksh_size, s.vshader, error) ||
-      !load_shader(s.code_mem, code_off, gs_draw_fsh_dksh_bytes, gs_draw_fsh_dksh_size, s.fshader, error)) {
+      !load_shader(s.code_mem, code_off, gs_draw_fsh_dksh_bytes, gs_draw_fsh_dksh_size, s.fshader, error) ||
+      !load_shader(s.code_mem, code_off, gs_strip_vsh_dksh_bytes, gs_strip_vsh_dksh_size, s.strip_vshader, error)) {
     shutdown();
     return false;
   }
@@ -2817,7 +2854,7 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.colour_active = 0;
   std::fprintf(stderr, "[hw-dk] init: colour×%d and depth surfaces created\n", kColourSlots);
   // NX-2026-11-27-AR: says which build wrote a log (run AQ's log could not be told from AP's).
-  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-FS)\n");
+  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-FY)\n");
   for (auto &d : s.depth_slots) d.is_depth = true;
 
   const uint32_t tex_bytes = tex_class_mem(kTexClassCount) + 0x1000u; // last page: the white texel
@@ -2885,6 +2922,12 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.ubo_mem = create_memblock(s.device, kParamsBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
                               &s.owned_ubo, error, "ubo");
   if (!s.ubo_mem) {
+    shutdown();
+    return false;
+  }
+  s.strip_ubo_mem = create_memblock(s.device, kStripParamsBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                    &s.owned_strip_ubo, error, "strip ubo");
+  if (!s.strip_ubo_mem) {
     shutdown();
     return false;
   }
@@ -2957,7 +3000,7 @@ void WritebackDk::shutdown() {
   if (s.cmdbuf) dkCmdBufDestroy(s.cmdbuf);
   if (s.pre_mem) dkMemBlockDestroy(s.pre_mem); // NX-2026-11-28-DV
   s.pre_mem = nullptr;
-  for (DkMemBlock m : {s.cmd_mem, s.desc_mem, s.ubo_mem, s.stage_mem, s.rb_mem, s.data_mem, s.tex_mem,
+  for (DkMemBlock m : {s.cmd_mem, s.desc_mem, s.ubo_mem, s.strip_ubo_mem, s.stage_mem, s.rb_mem, s.data_mem, s.tex_mem,
                        s.code_mem}) {
     if (m) dkMemBlockDestroy(m);
   }
@@ -2973,7 +3016,7 @@ void WritebackDk::shutdown() {
     if (s.colour[i].mem) dkMemBlockDestroy(s.colour[i].mem);
     std::free(s.owned_colour[i]);
   }
-  for (void *p : {s.owned_cmd, s.owned_code, s.owned_tex, s.owned_data, s.owned_stage, s.owned_rb, s.owned_ubo,
+  for (void *p : {s.owned_cmd, s.owned_code, s.owned_tex, s.owned_data, s.owned_stage, s.owned_rb, s.owned_ubo, s.owned_strip_ubo,
                   s.owned_desc}) {
     std::free(p);
   }
@@ -3889,6 +3932,15 @@ bool WritebackDk::scanout_impl(std::uint32_t fbp_pages, std::uint32_t fbw, std::
     ++stats_.gpu_scanouts;
     ++stats_.direct_presents;
     // NX-2026-11-28-DR: frame boundary of the trace.
+    if (gt4_zt_state == 1) {  // NX-2026-12-01-FX
+      gt4_zt_state = 2;
+      gt4_zt_lines = 0;
+      std::fprintf(stderr, "[zt] frame %u begins\n", gt4_zt_frames);
+    } else if (gt4_zt_state == 2) {
+      gt4_zt_state = 0;
+      std::fprintf(stderr, "[zt] frame %u ends, %u lines\n", gt4_zt_frames, gt4_zt_lines);
+      ++gt4_zt_frames;
+    }
     if (gt4_tr_state == 1) {
       gt4_tr_state = 2;
       std::fprintf(stderr, "[tr] frame begins\n");
@@ -3995,6 +4047,42 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
                  static_cast<unsigned>(hwgs::tex0::Psm(ctx.tex0)), 1u << hwgs::tex0::Tw(ctx.tex0), 1u << hwgs::tex0::Th(ctx.tex0),
                  static_cast<unsigned>(hwgs::tex0::Cbp(ctx.tex0)), static_cast<unsigned>(hwgs::tex0::Tfx(ctx.tex0)), batch.trace.xMin,
                  batch.trace.yMin, batch.trace.xMax, batch.trace.yMax, static_cast<unsigned long long>(ctx.test));
+  }
+  // NX-2026-12-01-FX
+  if (gt4_zt_state == 2 && gt4_zt_lines < 3000u) {
+    ++gt4_zt_lines;
+    std::uint32_t z_lo = 0xFFFFFFFFu, z_hi = 0u, count = 0u;
+    unsigned r = 0, g = 0, b = 0, a = 0;
+    if (!batch.strips.empty()) {
+      for (const gt4::strip3d::Record &record : batch.strips) {
+        gt4::strip3d::ScreenVertex screen[gt4::strip3d::kMaxVertices];
+        gt4::strip3d::transform(record, screen);
+        for (std::uint32_t k = 0; k < record.vertices; ++k) {
+          z_lo = std::min(z_lo, screen[k].z);
+          z_hi = std::max(z_hi, screen[k].z);
+        }
+        count += record.vertices;
+        r = screen[0].rgba[0], g = screen[0].rgba[1], b = screen[0].rgba[2], a = screen[0].rgba[3];
+      }
+    } else {
+      for (const auto &v : batch.vertices) {
+        z_lo = std::min(z_lo, v.z);
+        z_hi = std::max(z_hi, v.z);
+      }
+      count = static_cast<std::uint32_t>(batch.vertices.size());
+      if (count) r = batch.vertices[0].r, g = batch.vertices[0].g, b = batch.vertices[0].b, a = batch.vertices[0].a;
+    }
+    std::fprintf(stderr,
+                 "[zt] %s prim=%llx nv=%u frame %05x/%u/%02x msk=%08x zbuf=%llx test=%llx alpha=%llx tex %05x/%02x %ux%u tfx=%u "
+                 "box %d,%d-%d,%d z %08x-%08x rgba %02x%02x%02x%02x\n",
+                 batch.strips.empty() ? "P" : "S", static_cast<unsigned long long>(prim & 0x7FFu), count,
+                 static_cast<unsigned>(hwgs::frame::Fbp(ctx.frame)) * 32u, static_cast<unsigned>(hwgs::frame::Fbw(ctx.frame)),
+                 static_cast<unsigned>(hwgs::frame::Psm(ctx.frame)), static_cast<unsigned>(hwgs::frame::Fbmsk(ctx.frame)),
+                 static_cast<unsigned long long>(ctx.zbuf), static_cast<unsigned long long>(ctx.test),
+                 static_cast<unsigned long long>(ctx.alpha), static_cast<unsigned>(hwgs::tex0::Tbp0(ctx.tex0)),
+                 static_cast<unsigned>(hwgs::tex0::Psm(ctx.tex0)), 1u << hwgs::tex0::Tw(ctx.tex0), 1u << hwgs::tex0::Th(ctx.tex0),
+                 static_cast<unsigned>(hwgs::tex0::Tfx(ctx.tex0)), batch.drawRect.x0, batch.drawRect.y0, batch.drawRect.x1,
+                 batch.drawRect.y1, z_lo, z_hi, r, g, b, a);
   }
   DepthUse depth = depth_use(ctx);
   if (depth.never) return true; // every pixel fails the depth test: nothing is written
@@ -4280,7 +4368,15 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   }
 
   if (uses_depth) {
-    const uint32_t zcode = z_psm_code(ctx.zbuf);
+    // NX-2026-12-01-FW: cars seen through walls and scenery in a race. A depth slot was found by address, width
+    // and Z format, so a game that draws one Z buffer first as 32-bit and then as 24-bit (run FV's depth log has
+    // both at block 0, width 640) got two depth buffers, and what was drawn with one format was not tested
+    // against what the other had written. On a GS they are the same memory: a 24-bit Z buffer is the low 24 bits
+    // of the same 32-bit words. Both now use the 32-bit slot and its scale (z / 2^32; a 24-bit value is still
+    // exact in the 32-bit float depth); the largest Z stays that of the format the batch names.
+    const uint32_t zcode_named = z_psm_code(ctx.zbuf);
+    const uint32_t zcode = gt4_z_merge && zcode_named == hwgs::psm::kZ24 ? static_cast<uint32_t>(hwgs::psm::kZ32) : zcode_named;
+    ++gt4_z_merge_counts[zcode_named == hwgs::psm::kZ24 ? 0 : zcode_named == hwgs::psm::kZ32 ? 1 : 2];
     const auto z_psm = memory::decodePsm(zcode);
     if (!z_psm) {
       uses_depth = false;
@@ -4999,7 +5095,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   }
   if (uses_depth) {
     vs.z_scale = z_scale(s.dz().psm_code);
-    vs.z_max = z_max(s.dz().psm_code);
+    vs.z_max = z_max(z_psm_code(ctx.zbuf));  // NX-2026-12-01-FW: of the format the batch names, not of the slot
   }
   int sampler_index = 0;
   if (tme && (direct_rtt >= 0 || self_snap)) {
@@ -5372,14 +5468,24 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   // GS thread draws.
   static std::vector<GpuVert> verts;
   verts.clear();
-  verts.reserve(batch.vertices.size() * 3);
-  expand_prims(batch, vs, verts);
-  if (verts.empty()) return true;
-  if (verts.size() > s.vert_capacity) {
+  // NX-2026-12-01-FT: a batch of strip records (hw_strip3d.hpp) is drawn by gs_strip_vsh.glsl from the records'
+  // own vertices: three arrays (positions, texture coordinates, colours) of 16 bytes a vertex, in the vertex
+  // memory the primitives use. `vert_units` is that space in GpuVert units.
+  const bool strip_batch = !batch.strips.empty();
+  uint32_t strip_total = 0;
+  for (const gt4::strip3d::Record &record : batch.strips) strip_total += record.vertices;
+  if (!strip_batch) {
+    verts.reserve(batch.vertices.size() * 3);
+    expand_prims(batch, vs, verts);
+  }
+  const std::size_t vert_units =
+      strip_batch ? (static_cast<std::size_t>(strip_total) * 48u + 32u) / sizeof(GpuVert) + 2u : verts.size();
+  if (strip_batch ? strip_total == 0u : verts.empty()) return true;
+  if (vert_units > s.vert_capacity) {
     ++stats_.rejects[static_cast<int>(Reject::Other)];
     return true; // drop oversized batch rather than soft-draw
   }
-  if (s.vert_offset + verts.size() > s.vert_capacity || (s.recording && s.list_ops >= kMaxListOps)) {
+  if (s.vert_offset + vert_units > s.vert_capacity || (s.recording && s.list_ops >= kMaxListOps)) {
     s.submit(stats_);
     s.submit_and_wait(stats_); // vertex ring is single-buffered; must reclaim before overwrite
   } else if (gt4_gpu_eager && s.recording && s.list_ops - s.eager_mark >= kEagerOps) {
@@ -5388,15 +5494,38 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     s.submit(stats_);
     ++gt4_gpu_eager_submits;
   }
-  const bool lines = batch.prims.front().type == hwgs::PrimType::Line ||
-                     batch.prims.front().type == hwgs::PrimType::LineStrip;
+  const bool lines = !strip_batch && (batch.prims.front().type == hwgs::PrimType::Line ||
+                                      batch.prims.front().type == hwgs::PrimType::LineStrip);
 
   const uint32_t base = s.vert_offset;
-  std::memcpy(s.data_cpu + base * sizeof(GpuVert), verts.data(), verts.size() * sizeof(GpuVert));
-  s.vert_offset = base + static_cast<uint32_t>(verts.size());
+  const uint32_t strip_bytes0 = (base * static_cast<uint32_t>(sizeof(GpuVert)) + 15u) & ~15u;  // positions start here
+  if (strip_batch) {
+    std::uint8_t *positions = s.data_cpu + strip_bytes0;
+    std::uint8_t *coordinates = positions + strip_total * 16u;
+    std::uint8_t *colours = coordinates + strip_total * 16u;
+    uint32_t at = 0;
+    for (const gt4::strip3d::Record &record : batch.strips) {
+      const uint32_t n = record.vertices;
+      std::memcpy(positions + at * 16u, record.data, n * 16u);
+      std::memcpy(coordinates + at * 16u, record.data + n * 16u, n * 16u);
+      std::memcpy(colours + at * 16u, record.data + n * 32u, n * 16u);
+      at += n;
+    }
+  } else {
+    std::memcpy(s.data_cpu + base * sizeof(GpuVert), verts.data(), verts.size() * sizeof(GpuVert));
+  }
+  s.vert_offset = base + static_cast<uint32_t>(vert_units);
 
   s.begin_recording();
   s.list_ops += 3u; // a batch drawn twice (GpuBlend::twice) and its state changes
+  if (strip_batch) {
+    // NX-2026-12-01-FV: a batch of strip records writes far more commands than three operations' worth (its
+    // constants per record, a draw per strip, in up to three passes). Counted so that the command memory's limit
+    // (kMaxListOps) still holds.
+    uint32_t strips_in_batch = 0;
+    for (const gt4::strip3d::Record &record : batch.strips) strips_in_batch += record.strips;
+    s.list_ops += static_cast<uint32_t>(batch.strips.size()) + strips_in_batch / 4u;
+  }
   s.max_list_ops = std::max(s.max_list_ops, s.list_ops);
   DkImageView colour_view, depth_view;
   dkImageViewDefaults(&colour_view, &s.active_colour().image);
@@ -5409,7 +5538,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   dkCmdBufSetScissors(s.cmdbuf, 0, &sc, 1);
   if (lines) dkCmdBufSetLineWidth(s.cmdbuf, 1.f);
 
-  const DkShader *shaders[] = {&s.vshader, &s.fshader};
+  const DkShader *shaders[] = {strip_batch ? &s.strip_vshader : &s.vshader, &s.fshader};
   dkCmdBufBindShaders(s.cmdbuf, DkStageFlag_GraphicsMask, shaders, 2);
   DkRasterizerState rs;
   dkRasterizerStateDefaults(&rs);
@@ -5439,6 +5568,20 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   }
   dkCmdBufBindTexture(s.cmdbuf, DkStage_Fragment, 0, dkMakeTextureHandle(image_index, sampler_index));
 
+  if (strip_batch) {
+    // NX-2026-12-01-FT: three vertex buffers of 16 bytes a vertex.
+    DkVtxAttribState strip_attrs[3] = {
+        {0, 0, 0, DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
+        {1, 0, 0, DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
+        {2, 0, 0, DkVtxAttribSize_4x32, DkVtxAttribType_Uint, 0},
+    };
+    DkVtxBufferState strip_buffers[3] = {{16, 0}, {16, 0}, {16, 0}};
+    dkCmdBufBindVtxAttribState(s.cmdbuf, strip_attrs, 3);
+    dkCmdBufBindVtxBufferState(s.cmdbuf, strip_buffers, 3);
+    for (uint32_t i = 0; i < 3u; ++i)
+      dkCmdBufBindVtxBuffer(s.cmdbuf, i, dkMemBlockGetGpuAddr(s.data_mem) + strip_bytes0 + i * strip_total * 16u, strip_total * 16u);
+    dkCmdBufBindUniformBuffer(s.cmdbuf, DkStage_Vertex, 0, dkMemBlockGetGpuAddr(s.strip_ubo_mem), kStripParamsBytes);
+  } else {
   DkVtxAttribState attrs[4] = {
       {0, 0, offsetof(GpuVert, x), DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0},
       {0, 0, offsetof(GpuVert, r), DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
@@ -5450,6 +5593,52 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   dkCmdBufBindVtxBufferState(s.cmdbuf, &bufstate, 1);
   dkCmdBufBindVtxBuffer(s.cmdbuf, 0, dkMemBlockGetGpuAddr(s.data_mem) + base * sizeof(GpuVert),
                         static_cast<uint32_t>(verts.size() * sizeof(GpuVert)));
+  }
+  // NX-2026-12-01-FT: the draws of a batch of strip records. Per record: its constants, and the winding that
+  // faces the viewer. The program draws a triangle whose area in `s` is positive (first triangle of a strip;
+  // the order alternates after it, as the GPU's strips do). Window x = s.x * scale.x and NDC y = y_sign *
+  // s.y * scale.y, and NDC is y up with counter-clockwise as DkFrontFace_CCW: positive area in `s` is
+  // counter-clockwise on screen when scale.x * scale.y * y_sign is positive.
+  const auto draw_strips = [&]() {
+    const int32_t offset_x = static_cast<int32_t>(BitRange(ctx.xyoffset, 0, 15));
+    const int32_t offset_y = static_cast<int32_t>(BitRange(ctx.xyoffset, 32, 47));
+    int bound_front = -1;
+    uint32_t first = 0;
+    for (const gt4::strip3d::Record &record : batch.strips) {
+      StripParams sp{};
+      std::memcpy(sp.matrix, record.matrix, sizeof(sp.matrix));
+      std::memcpy(sp.limit, record.limit, sizeof(sp.limit));
+      std::memcpy(sp.scale, record.scale, sizeof(sp.scale));
+      std::memcpy(sp.offset, record.offset, sizeof(sp.offset));
+      sp.window[0] = static_cast<float>(offset_x);
+      sp.window[1] = static_cast<float>(offset_y);
+      sp.window[2] = 2.f / static_cast<float>(kDkSurface);
+      sp.window[3] = vs.y_sign;
+      sp.depth[0] = static_cast<float>(vs.z_max);
+      sp.depth[1] = static_cast<float>(vs.z_scale);
+      sp.depth[2] = vs.st_scale_s;
+      sp.depth[3] = vs.st_scale_t;
+      sp.misc[0] = record.xyzf ? 1.f : 0.f;
+      dkCmdBufPushConstants(s.cmdbuf, dkMemBlockGetGpuAddr(s.strip_ubo_mem), kStripParamsBytes, 0, sizeof(StripParams), &sp);
+      const bool positive = (record.scale[0] * record.scale[1] * vs.y_sign > 0.f) != (gt4_strip3d_flip != 0);
+      const int front = gt4_strip3d_nocull ? 2 : positive ? 1 : 0;
+      if (front != bound_front) {
+        DkRasterizerState strip_rs;
+        dkRasterizerStateDefaults(&strip_rs);
+        strip_rs.cullMode = front == 2 ? DkFace_None : DkFace_Back;
+        strip_rs.frontFace = front == 1 ? DkFrontFace_CCW : DkFrontFace_CW;
+        dkCmdBufBindRasterizerState(s.cmdbuf, &strip_rs);
+        bound_front = front;
+      }
+      uint32_t at = first;
+      for (uint32_t i = 0; i < record.strips; ++i) {
+        if (record.count[i] >= 3u && at + record.count[i] <= first + record.vertices)
+          dkCmdBufDraw(s.cmdbuf, DkPrimitive_TriangleStrip, record.count[i], 1, at, 0);
+        at += record.count[i];
+      }
+      first += record.vertices;
+    }
+  };
 
   const DkCompareOp z_op = !depth.test ? DkCompareOp_Always
                                        : (hwgs::test::Ztst(ctx.test) == kZtstGequal ? DkCompareOp_Gequal
@@ -5486,6 +5675,10 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     dkCmdBufBindColorWriteState(s.cmdbuf, &cws);
     params.test[2] = invert ? 1.f : 0.f;
     dkCmdBufPushConstants(s.cmdbuf, dkMemBlockGetGpuAddr(s.ubo_mem), kParamsBytes, 0, sizeof(Params), &params);
+    if (strip_batch) {
+      draw_strips();
+      return;
+    }
     dkCmdBufDraw(s.cmdbuf, lines ? DkPrimitive_Lines : DkPrimitive_Triangles, static_cast<uint32_t>(verts.size()), 1, 0, 0);
   };
   // NX-2026-11-27-AF: first of two draws for an Ad blend. Colour only: alpha must stay as it is
@@ -5525,7 +5718,13 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
   if (uses_depth) ++stats_.depth_batches;
   stats_.batches++;
   stats_.draws++;
-  stats_.vertices += verts.size();
+  stats_.vertices += strip_batch ? strip_total : verts.size();
+  if (strip_batch) {
+    ++gt4_strip3d_backend[0];
+    gt4_strip3d_backend[1] += batch.strips.size();
+    for (const gt4::strip3d::Record &record : batch.strips) gt4_strip3d_backend[2] += record.strips;
+    gt4_strip3d_backend[3] += strip_total;
+  }
   return true;
 #endif
 }

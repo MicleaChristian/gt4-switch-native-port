@@ -138,6 +138,7 @@ private:
 
     void TakeSnapshot(uint32_t contextIndex);
     void StripRun(const StripVertex* vertices, size_t count);  // NX-2026-11-29-EL
+    void NativeStrip(uint32_t number);                          // NX-2026-12-01-FT (hw_strip3d.hpp)
     Vertex MakeVertex(const GifKick& kick, const ContextRegs& ctx) const;
     bool BuildCandidate(PrimType type, Candidate& candidate) const;
     bool ShouldDraw(const Candidate& candidate, PrimType type, uint32_t contextIndex,

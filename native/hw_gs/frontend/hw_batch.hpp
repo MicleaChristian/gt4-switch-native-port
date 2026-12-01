@@ -11,6 +11,7 @@
 #include "hw_gs_counters.hpp"
 #include "hw_gs_registers.hpp"
 #include "hw_gs_types.hpp"
+#include "hw_strip3d.hpp"
 
 namespace hwgs {
 
@@ -82,8 +83,12 @@ struct Batch {
     PixelRect drawRect;
     FlushReason reason = FlushReason::Count;
     VertexTrace trace;
+    // NX-2026-12-01-FT: strips the renderer transforms itself (hw_strip3d.hpp). A batch holds either these or
+    // primitives. With strips, `vertices` holds four corners that only carry the bounds of the strips' texture
+    // coordinates and of the drawn area, for the code that sizes texture reads.
+    std::vector<gt4::strip3d::Record> strips;
 
-    bool Empty() const { return prims.empty(); }
+    bool Empty() const { return prims.empty() && strips.empty(); }
     void Clear();
 };
 

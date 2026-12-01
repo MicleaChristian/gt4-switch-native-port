@@ -13,6 +13,16 @@
 #include "gt4_nx_build_id.hpp"
 extern int gt4_nx_bench_ended;  // main.cpp: quit the program after a bench replay
 extern "C" int gt4_pgl_native;  // NX-2026-12-01-FO: switch/source/pgl_native_nx.cpp
+extern "C" {
+// NX-2026-12-01-FT: native 3D path, strips transformed by the GPU (switch/source/strip3d_nx.cpp)
+extern int gt4_strip3d;
+extern int gt4_strip3d_flip, gt4_strip3d_nocull;  // native/hw_gs/backend_dk/writeback_dk.cpp
+extern int gt4_z_merge;                           // NX-2026-12-01-FW, writeback_dk.cpp
+extern int gt4_zt_state;                          // NX-2026-12-01-FX, writeback_dk.cpp: depth trace of one frame
+int gt4_zt_on = 0;                                // 1 with `ztrace.on`
+void gt4_strip3d_install(int gpu);
+void gt4_strip3d_report(unsigned long long frame);
+}
 namespace gt4::pgl_native {
 void start();
 void vblank(std::uint64_t frame);
@@ -286,8 +296,14 @@ void switch_host_vblank() {
     // VBlanks from the moment both sticks are pressed.
     const u64 held = padGetButtons(&g_boot_pad);
     gt4::census::vblank(frame, g_bench.window_first(), (held & HidNpadButton_StickL) && (held & HidNpadButton_StickR));
+    // NX-2026-12-01-FX: depth trace; a new one only after the sticks were released.
+    static bool zt_released = true;
+    const bool both = (held & HidNpadButton_StickL) && (held & HidNpadButton_StickR);
+    if (gt4_zt_on && both && zt_released && gt4_zt_state == 0) gt4_zt_state = 1;
+    zt_released = !both;
   }
   gt4::pgl_native::vblank(frame);  // NX-2026-12-01-FO: the order channel's counters
+  gt4_strip3d_report(frame);       // NX-2026-12-01-FT
   if (g_bench.finished()) {
     gt4_nx_bench_ended = 1;
     write_halt_log("bench end");
@@ -633,6 +649,23 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     std::fprintf(stderr, "[gt4-switch] pglnative.off found: the native graphics layer is off\n");
   }
   gt4::pgl_native::start();
+  // NX-2026-12-01-FT: native 3D path, slice G1 (strip3d_nx.cpp, docs/switch/NATIVE-3D.md).
+  {
+    const std::filesystem::path dir(app);
+    const bool cpu = std::filesystem::exists(dir / "strip3d.cpu");
+    if (std::filesystem::exists(dir / "strip3d.off")) gt4_strip3d = 0;
+    if (std::filesystem::exists(dir / "strip3d.flip")) gt4_strip3d_flip = 1;
+    if (std::filesystem::exists(dir / "strip3d.nocull")) gt4_strip3d_nocull = 1;
+    if (std::filesystem::exists(dir / "zmerge.off")) gt4_z_merge = 0;
+    if (std::filesystem::exists(dir / "ztrace.on")) {
+      gt4_zt_on = 1;
+      std::fprintf(stderr, "[gt4-switch] ztrace.on found: both sticks pressed traces the depth use of one frame ([zt] lines)\n");
+    }
+    std::fprintf(stderr, "[gt4-switch] zmerge: %d (24-bit and 32-bit Z on one buffer share a depth buffer)\n", gt4_z_merge);
+    gt4_strip3d_install(cpu ? 0 : 1);
+    std::fprintf(stderr, "[gt4-switch] strip3d: on=%d transform=%s flip=%d nocull=%d\n", gt4_strip3d, cpu ? "cpu" : "gpu",
+                 gt4_strip3d_flip, gt4_strip3d_nocull);
+  }
   // NX-2026-12-01-FM: call census for the native renderer work (census_nx.cpp); measurement only.
   if (std::filesystem::exists(std::filesystem::path(app) / "census.on")) {
     gt4::census::enable(app.c_str(), kGt4NxBuildId);

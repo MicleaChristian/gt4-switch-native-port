@@ -63,6 +63,15 @@ struct Stats2058 {
 };
 inline Stats2058 g_stats_2058;
 
+// NX-2026-12-01-FT, native 3D path (native/hw_gs/frontend/hw_strip3d.hpp): when set, run_2058 offers the call's
+// input here instead of kicking the packet it built. `first` is vertex 0 (VF2 at entry), `registers` holds
+// VF24, VF25, VF26, VF28, VF29, VF30, VF31 as the program received them, `tag` is the GIF tag of the packet and
+// `output` the first of the program's three quadwords a vertex. Returning true means the sink has sent the strip
+// on its own way and the packet is not kicked; false leaves everything as it was.
+inline bool (*g_strip_sink)(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4],
+                            std::uint32_t vertices, std::uint32_t strips, const std::uint32_t registers[7][4],
+                            const std::uint8_t *tag, const std::uint8_t *output) = nullptr;
+
 constexpr std::uint64_t kKey2058 = 0x7c1969f9a38c9e08ull;
 constexpr std::uint32_t kEntry2058 = 0x2058u;
 
@@ -234,6 +243,14 @@ inline bool run_2058(ps2::Vu0Regs &r, std::uint8_t *mem) {
     c.st_zw = v4u{0u, 0u, zero_one[3], zero_one[0]};
     c.one = r.vf[0].w[3];
 
+    // NX-2026-12-01-FT: what the strip sink needs, taken before the registers change.
+    std::uint32_t sink_first[4], sink_registers[7][4];
+    std::memcpy(sink_first, r.vf[2].w, 16);
+    {
+        const int sources[7] = {24, 25, 26, 28, 29, 30, 31};
+        for (int i = 0; i < 7; ++i) std::memcpy(sink_registers[i], r.vf[sources[i]].w, 16);
+    }
+
     v4f s[kMaxVertices];
     std::uint32_t flags_last = 0;
     if (!vertices(r, mem, c, base, strips, s, flags_last)) return ++st.values, false;
@@ -305,7 +322,8 @@ inline bool run_2058(ps2::Vu0Regs &r, std::uint8_t *mem) {
     r.tpc = 8912u;
     store_q(mem, out, load_q(mem, base + 191u));
     if (r.vi[14] != 0) ps2::vu::kick(1, r.vi[14]);
-    ps2::vu::kick(1, out);
+    if (!(g_strip_sink && g_strip_sink(mem, base, sink_first, total, strips, sink_registers, mem + out * 16u, mem + (out + 1u) * 16u)))
+        ps2::vu::kick(1, out);
     ++st.native;
     st.vertices += n;
     return true;

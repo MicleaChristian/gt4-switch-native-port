@@ -59,6 +59,7 @@ bool RectsOverlap(const PixelRect& a, const PixelRect& b) {
 void Batch::Clear() {
     vertices.clear();
     prims.clear();
+    strips.clear();
     drawRect = PixelRect{};
     cls = PrimClass::Invalid;
     trace = VertexTrace{};

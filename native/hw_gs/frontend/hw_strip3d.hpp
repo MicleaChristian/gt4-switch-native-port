@@ -1,0 +1,225 @@
+// Copyright 2026 GT4Recomp contributors. Licensed under the MIT License (see LICENSE).
+//
+// NX-2026-12-01-FT, native 3D path, slice G1: triangle strips that the GPU transforms.
+//
+// The game's VU1 strip programs (entry 0x2058 and the entries that lead into its loop, see
+// tools/vu_recomp/src/vu1_native_2058.hpp) take object-space vertices from VU memory, transform each one on the
+// CPU and send the screen-space result to the GS as a GIF packet. With this path the VU thread sends the program's
+// input instead (a Record), and the GS backend draws it with a vertex shader that does the program's arithmetic.
+//
+// This file is the record and the same arithmetic in C++. The C++ form is used (a) to check the arithmetic against
+// the program's own output, on the PC (tools/emu-debug/vu1replay with VU1STRIP3D=1) and on the console, and (b) as
+// the drawing path for a strip the GPU path does not take (the front end then feeds the result to its ordinary
+// strip code).
+//
+// The program, per vertex (position v, texture coordinate st, colour c):
+//     p   = M0 * v.x + M1 * v.y + M2 * v.z + M3
+//     Q   = 1 / p.w
+//     s   = min(p, limit) * Q
+//     XYZ = trunc((s * scale + offset) * 16)        x and y: 12.4 window coordinates, z and w: see below
+//     STQ = (st.x * Q, st.y * Q, Q)
+// A triangle is drawn when it faces the viewer: the z of the cross product of its two edges in `s` is positive,
+// with the edge order alternating along the strip. The first two vertices of a strip draw nothing.
+//
+// NX-2026-12-01-FU: the third register of the packet's tag says how the GS reads z and w. XYZ2: Z is the 32 bits
+// of z. XYZF2 (what the race uses; run FT read it as XYZ2 and every depth was 16 times too large): Z is bits 4 to
+// 27 of z, the fog value F is bits 4 to 11 of w. In both, bit 15 of w is the "no drawing" bit.
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+namespace gt4::strip3d {
+
+constexpr std::uint32_t kSignature = 0x4E585333u;  // "NXS3": upper half of a strip marker's NOP data
+constexpr std::uint32_t kMaxVertices = 64;         // the program's buffers hold 64
+constexpr std::uint32_t kMaxStrips = 20;
+
+struct Record {
+    std::uint32_t number = 0;            // the marker's number
+    std::uint16_t vertices = 0;
+    std::uint16_t strips = 0;
+    std::uint16_t count[kMaxStrips] = {};  // vertices of each strip
+    std::uint32_t xyzf = 0;              // 1: the packet's vertices are XYZF2 (Z of 24 bits, fog); 0: XYZ2
+    float matrix[16] = {};               // M0, M1, M2, M3 (VF28 to VF31), four floats each
+    float limit[4] = {};                 // VF24; a lane without a limit holds the largest float
+    float scale[4] = {};                 // VF25
+    float offset[4] = {};                // VF26
+    // Positions (x, y, z, unused), then texture coordinates (s, t, unused, unused), then colours (four 32-bit
+    // integers, the low byte of each counts), 16 bytes each, `vertices` of each kind.
+    std::uint8_t data[kMaxVertices * 48u] = {};
+};
+
+struct ScreenVertex {
+    std::uint32_t x = 0, y = 0;  // 16 bits each, as the XYZ2 register takes them
+    std::uint32_t z = 0;
+    std::uint32_t s = 0, t = 0, q = 0;  // float bits
+    std::uint8_t rgba[4] = {};
+    std::uint8_t fog = 0;  // XYZF2 only
+    bool drawing = false;
+};
+
+inline std::int32_t trunc16(float value) {
+    const float scaled = value * 16.0f;
+    if (!(scaled > -2147483648.0f)) return INT32_MIN;  // also not-a-number
+    if (scaled >= 2147483648.0f) return INT32_MAX;
+    return static_cast<std::int32_t>(scaled);
+}
+
+// The program's arithmetic in single precision. `out` receives record.vertices entries.
+inline void transform(const Record &record, ScreenVertex *out) {
+    const float *m = record.matrix;
+    const std::uint32_t n = record.vertices;
+    const std::uint8_t *positions = record.data;
+    const std::uint8_t *coordinates = record.data + n * 16u;
+    const std::uint8_t *colours = record.data + n * 32u;
+    float sx[kMaxVertices], sy[kMaxVertices];
+    std::uint32_t k = 0;
+    for (std::uint32_t strip = 0; strip < record.strips; ++strip) {
+        for (std::uint32_t j = 0; j < record.count[strip] && k < n && k < kMaxVertices; ++j, ++k) {
+            float v[4], st[4];
+            std::uint32_t c[4];
+            std::memcpy(v, positions + k * 16u, 16);
+            std::memcpy(st, coordinates + k * 16u, 16);
+            std::memcpy(c, colours + k * 16u, 16);
+            float p[4], s[4];
+            for (int i = 0; i < 4; ++i) p[i] = ((m[i] * v[0] + m[4 + i] * v[1]) + m[8 + i] * v[2]) + m[12 + i];
+            const float q = 1.0f / p[3];
+            for (int i = 0; i < 4; ++i) s[i] = (p[i] <= record.limit[i] ? p[i] : record.limit[i]) * q;
+            sx[k] = s[0];
+            sy[k] = s[1];
+            ScreenVertex &o = out[k];
+            o.x = static_cast<std::uint32_t>(trunc16(s[0] * record.scale[0] + record.offset[0])) & 0xFFFFu;
+            o.y = static_cast<std::uint32_t>(trunc16(s[1] * record.scale[1] + record.offset[1])) & 0xFFFFu;
+            o.z = static_cast<std::uint32_t>(trunc16(s[2] * record.scale[2] + record.offset[2]));
+            if (record.xyzf) {
+                o.z = (o.z >> 4) & 0xFFFFFFu;
+                o.fog = static_cast<std::uint8_t>(static_cast<std::uint32_t>(trunc16(s[3] * record.scale[3] + record.offset[3])) >> 4);
+            }
+            const float fs = st[0] * q, ft = st[1] * q;
+            std::memcpy(&o.s, &fs, 4);
+            std::memcpy(&o.t, &ft, 4);
+            std::memcpy(&o.q, &q, 4);
+            for (int i = 0; i < 4; ++i) o.rgba[i] = static_cast<std::uint8_t>(c[i]);
+            o.drawing = false;
+            if (j >= 2u) {
+                const float older_x = sx[k - 2] - sx[k - 1], older_y = sy[k - 2] - sy[k - 1];
+                const float newer_x = sx[k - 1] - sx[k], newer_y = sy[k - 1] - sy[k];
+                const float a = (j & 1u) ? newer_x * older_y : older_x * newer_y;
+                const float b = (j & 1u) ? older_x * newer_y : newer_x * older_y;
+                const float z = a - b;
+                std::uint32_t bits;
+                std::memcpy(&bits, &z, 4);
+                o.drawing = (bits >> 31) == 0u && (bits & 0x7F800000u) != 0u;
+            }
+        }
+    }
+}
+
+// NX-2026-12-01-FV: the range of the window coordinates (1/16 pixel, before XYOFFSET) of a record's vertices, by
+// the arithmetic of transform() for x and y only. Returns false when a value is not usable (the caller then
+// takes the largest area). Run FU gave a batch of records the whole scissor rectangle as its drawn area; the
+// renderer keeps that area as "pixels the GPU holds that GS memory does not", wrote all of it back to GS memory
+// later, and the textures the game keeps in the same memory as its small render targets turned to noise.
+inline bool bounds(const Record &record, std::int32_t &x0, std::int32_t &y0, std::int32_t &x1, std::int32_t &y1) {
+    const float *m = record.matrix;
+    const std::uint32_t n = record.vertices;
+    bool first = true;
+    for (std::uint32_t k = 0; k < n && k < kMaxVertices; ++k) {
+        float v[4];
+        std::memcpy(v, record.data + k * 16u, 16);
+        const float pw = ((m[3] * v[0] + m[7] * v[1]) + m[11] * v[2]) + m[15];
+        float px = ((m[0] * v[0] + m[4] * v[1]) + m[8] * v[2]) + m[12];
+        float py = ((m[1] * v[0] + m[5] * v[1]) + m[9] * v[2]) + m[13];
+        const float q = 1.0f / pw;
+        if (!(px <= record.limit[0])) px = record.limit[0];
+        if (!(py <= record.limit[1])) py = record.limit[1];
+        const float fx = (px * q * record.scale[0] + record.offset[0]) * 16.0f;
+        const float fy = (py * q * record.scale[1] + record.offset[1]) * 16.0f;
+        if (!(fx > -1048576.0f && fx < 1048576.0f && fy > -1048576.0f && fy < 1048576.0f)) return false;
+        const std::int32_t x = static_cast<std::int32_t>(fx), y = static_cast<std::int32_t>(fy);
+        if (first) {
+            x0 = x1 = x;
+            y0 = y1 = y;
+            first = false;
+        }
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+    }
+    return !first;
+}
+
+// Differences between transform() and what the program wrote (three quadwords a vertex: STQ, colour, XYZ with
+// the "no drawing" bit in bit 15 of the fourth word).
+struct Check {
+    unsigned long long calls = 0, vertices = 0;
+    unsigned long long xy_same = 0, xy_one = 0, xy_more = 0;  // x and y: equal, one unit (1/16 pixel) apart, more
+    unsigned long long z_same = 0, z_near = 0, z_more = 0;    // z: equal, at most 256 apart, more
+    unsigned long long facing_differs = 0;
+    unsigned long long q_differs = 0;                         // Q more than 4 units in the last place apart
+    unsigned long long colour_differs = 0;
+    unsigned long long fog_differs = 0;                       // fog more than 1 apart
+    unsigned long long xyzf_calls = 0;
+    std::uint32_t worst_xy = 0, worst_z = 0;
+};
+
+inline std::uint32_t apart(std::uint32_t a, std::uint32_t b) { return a > b ? a - b : b - a; }
+
+inline void check(const Record &record, const std::uint8_t *program_output, Check &result) {
+    ScreenVertex mine[kMaxVertices];
+    transform(record, mine);
+    ++result.calls;
+    if (record.xyzf) ++result.xyzf_calls;
+    for (std::uint32_t k = 0; k < record.vertices; ++k) {
+        std::uint32_t stq[4], colour[4], xyz[4];
+        std::memcpy(stq, program_output + k * 48u, 16);
+        std::memcpy(colour, program_output + k * 48u + 16u, 16);
+        std::memcpy(xyz, program_output + k * 48u + 32u, 16);
+        const ScreenVertex &v = mine[k];
+        ++result.vertices;
+        const std::uint32_t dxy = apart(v.x, xyz[0] & 0xFFFFu) > apart(v.y, xyz[1] & 0xFFFFu) ? apart(v.x, xyz[0] & 0xFFFFu)
+                                                                                           : apart(v.y, xyz[1] & 0xFFFFu);
+        ++(dxy == 0u ? result.xy_same : dxy == 1u ? result.xy_one : result.xy_more);
+        if (dxy > result.worst_xy) result.worst_xy = dxy;
+        const std::uint32_t dz = apart(v.z, record.xyzf ? (xyz[2] >> 4) & 0xFFFFFFu : xyz[2]);
+        if (record.xyzf && apart(v.fog, (xyz[3] >> 4) & 0xFFu) > 1u) ++result.fog_differs;
+        ++(dz == 0u ? result.z_same : dz <= 256u ? result.z_near : result.z_more);
+        if (dz > result.worst_z) result.worst_z = dz;
+        if (v.drawing != (((xyz[3] >> 15) & 1u) == 0u)) ++result.facing_differs;
+        if (apart(v.q, stq[2]) > 4u) ++result.q_differs;
+        if (v.rgba[0] != (colour[0] & 0xFFu) || v.rgba[1] != (colour[1] & 0xFFu) || v.rgba[2] != (colour[2] & 0xFFu) ||
+            v.rgba[3] != (colour[3] & 0xFFu))
+            ++result.colour_differs;
+    }
+}
+
+// Fills a record from the program's input. `base` is the program's VI2 at entry, `first` its VF2 (vertex 0);
+// `registers` holds VF24, VF25, VF26, VF28, VF29, VF30, VF31 as the program received them, `tag` is the GIF tag
+// of the program's packet.
+inline void fill(Record &record, const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4],
+                 std::uint32_t vertices, std::uint32_t strips, const std::uint32_t registers[7][4], const std::uint8_t *tag) {
+    std::uint64_t tag_registers;
+    std::memcpy(&tag_registers, tag + 8, 8);
+    record.xyzf = ((tag_registers >> 8) & 0xFu) == 4u ? 1u : 0u;
+    record.vertices = static_cast<std::uint16_t>(vertices);
+    record.strips = static_cast<std::uint16_t>(strips);
+    for (std::uint32_t i = 0; i < strips && i < kMaxStrips; ++i) {
+        std::uint16_t length;
+        std::memcpy(&length, vu_memory + (base + 64u + i) * 16u + 12u, 2);
+        record.count[i] = static_cast<std::uint16_t>(length / 3u + 2u);
+    }
+    std::memcpy(record.limit, registers[0], 16);
+    for (int i = 0; i < 4; ++i)
+        if ((registers[0][i] & 0x7F800000u) == 0x7F800000u) record.limit[i] = 3.4028234663852886e38f;  // no limit
+    std::memcpy(record.scale, registers[1], 16);
+    std::memcpy(record.offset, registers[2], 16);
+    std::memcpy(record.matrix, registers[3], 64);
+    std::memcpy(record.data, first, 16);
+    if (vertices > 1u) std::memcpy(record.data + 16u, vu_memory + base * 16u, (vertices - 1u) * 16u);
+    std::memcpy(record.data + vertices * 16u, vu_memory + (base + 63u) * 16u, vertices * 16u);
+    std::memcpy(record.data + vertices * 32u, vu_memory + (base + 127u) * 16u, vertices * 16u);
+}
+
+}  // namespace gt4::strip3d

@@ -38,7 +38,8 @@ Done when: every GT mode menu screen holds 60 FPS at the stock clock, and worklo
 
 - **P2: race rendering.** Native renderer for cars and track (GS workloads 4 and 5) with the vertex transform on the
   GPU. The graphics thread limits the race today (about 27 FPS). Part of P2:
-  - cars visible through walls (old depth/draw-order problem; fixed with the race renderer);
+  - cars visible through walls: fixed in build FY, 2026-12-01 (the renderer wrote depth with the depth test off;
+    see NATIVE-3D.md);
   - licence races crash on launch: fixed first in P2, so licence races can be used as race test scenes (needs a
     run with `logsync.on`; check once with `vunative.off`).
 - **P3: main thread.** Game code built with link-time and profile-guided optimisation, then the hottest functions.

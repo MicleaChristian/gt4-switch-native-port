@@ -1063,8 +1063,34 @@ unsigned long long gt4_native_top_calls[2] = {0, 0}, gt4_native_top_done[2] = {0
 unsigned long long gt4_native_kick_calls[2] = {0, 0}, gt4_native_kick_done[2] = {0, 0};  // NX-2026-11-29-EP: 1b60, 1c50
 }
 
+#if defined(__SWITCH__)
+// NX-2026-12-01-FT, native 3D path (switch/source/strip3d_nx.cpp, native/hw_gs/frontend/hw_strip3d.hpp): the strip
+// program's input goes to the GS thread as a record, and a marker takes the place of its packet: a GIF packet
+// with the packet's own PRE and PRIM fields and one A+D write to the NOP register that carries the record's
+// number. Not while a checker or the capture collects kicks.
+extern "C" std::uint32_t gt4_strip3d_put(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4],
+                                          std::uint32_t vertices, std::uint32_t strips, const std::uint32_t registers[7][4],
+                                          const std::uint8_t *tag, const std::uint8_t *output);
+bool strip3d_sink(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4], std::uint32_t vertices,
+                  std::uint32_t strips, const std::uint32_t registers[7][4], const std::uint8_t *tag, const std::uint8_t *output) {
+    if (g_kick_sink) return false;
+    const std::uint32_t number = gt4_strip3d_put(vu_memory, base, first, vertices, strips, registers, tag, output);
+    if (number == 0u) return false;
+    std::uint64_t tag_low;
+    std::memcpy(&tag_low, tag, 8);
+    std::uint64_t packet[4];
+    packet[0] = 1ull | (1ull << 15) | (tag_low & (0xFFFull << 46)) | (1ull << 60);  // 1 loop, end of packet, PRE and PRIM, 1 register
+    packet[1] = 0xEull;                                                             // A+D
+    packet[2] = (0x4E585333ull << 32) | number;                                     // gt4::strip3d::kSignature
+    packet[3] = 0x7Full;                                                            // NOP
+    gif::transfer(1, reinterpret_cast<const std::uint8_t *>(packet), 2);
+    return true;
+}
+#endif
+
 void aot_run_compiled(const gt4::vugen::ProgramEntry &program) {
 #if defined(__SWITCH__)
+    if (!gt4::vunative::g_strip_sink) gt4::vunative::g_strip_sink = strip3d_sink;  // NX-2026-12-01-FT
     // NX-2026-11-28-DO: hand-written program in place of the translated one
     // (tools/vu_recomp/src/vu1_native_2058.hpp). It returns false, with nothing changed that the
     // translated program does not rewrite, for a call it does not take. Off with `vunative.off`.

@@ -279,6 +279,9 @@ void FrontEnd::StripVertices(const StripVertex* vertices, size_t count) {
 // and then into a local array. Run EK, race: Kick, ShouldDraw, AppendPrimitive, MakeVertex, BuildCandidate and
 // StripVertices were 15% of the GS thread, for about 520 batches per frame.
 void FrontEnd::StripRun(const StripVertex* vertices, size_t count) {
+    if (!batch_.strips.empty()) {
+        FlushBatch(FlushReason::PrimChanged);  // NX-2026-12-01-FT: a batch holds strip records or primitives
+    }
     const uint64_t prim = registers_.EffectivePrim();
     const uint32_t typeBits = static_cast<uint32_t>(prim & 7u);
     const PrimType type = PrimType::TriangleStrip;
@@ -443,6 +446,140 @@ void FrontEnd::StripRun(const StripVertex* vertices, size_t count) {
 
 extern "C" {
 extern void (*gt4_gs_native_marker_hook)(std::uint64_t data);  // hw_gs_registers.cpp
+extern const void *(*gt4_gs_strip_fetch_hook)(std::uint32_t number);  // NX-2026-12-01-FT, hw_gs_registers.cpp
+extern int gt4_gs_strip_gpu;
+extern unsigned long long gt4_gs_strip_counts[4];
+}
+
+// NX-2026-12-01-FT: a strip record named by a marker in the stream (hw_strip3d.hpp). The packet it stands for held
+// the record's vertices transformed, as PACKED STQ, RGBAQ, XYZ2; its tag has already written PRIM.
+//
+// With gt4_gs_strip_gpu the record goes into the batch as it is and the renderer transforms it. A batch then holds
+// only records, and it ends as an ordinary batch ends: on the flush rules (DecideFlush reads the registers and the
+// snapshot, not the vertices), on a transfer, a VBlank, or when a primitive arrives. The bounds a batch of
+// primitives gets from its vertices are, for records: the drawn area = the range of the records' window
+// coordinates (gt4::strip3d::bounds, one pixel wider on every side, inside the scissor rectangle), the texture
+// coordinates = the range of the records' own (they are s / q already). The rules that look at single primitives
+// (the cull rectangle, degenerate and uncovered triangles, the auto-flush of a batch that draws over its own
+// texture) are not applied; the rasteriser drops what covers no pixel.
+//
+// Otherwise, or for a record the renderer cannot take as it is (flat shading, fog without a fog value in the
+// vertices, UV addressing, not a triangle strip), the arithmetic runs here and the result goes through the strip code as the packet's vertices would.
+void FrontEnd::NativeStrip(uint32_t number) {
+    const auto* record = static_cast<const gt4::strip3d::Record*>(gt4_gs_strip_fetch_hook(number));
+    if (record == nullptr) {
+        ++gt4_gs_strip_counts[3];
+        return;
+    }
+    const uint64_t prim = registers_.EffectivePrim();
+    const uint32_t contextIndex = static_cast<uint32_t>((prim >> primbit::kCtxt) & 1u);
+    const ContextRegs& ctx = registers_.Context(contextIndex);
+    const bool direct = gt4_gs_strip_gpu != 0 && static_cast<PrimType>(prim & 7u) == PrimType::TriangleStrip &&
+                        Bit(prim, primbit::kIip) && !Fst(prim) && (record->xyzf != 0u || !Bit(prim, primbit::kFge));
+    if (!direct) {
+        gt4::strip3d::ScreenVertex screen[gt4::strip3d::kMaxVertices];
+        StripVertex vertices[gt4::strip3d::kMaxVertices];
+        gt4::strip3d::transform(*record, screen);
+        for (uint32_t k = 0; k < record->vertices; ++k) {
+            const gt4::strip3d::ScreenVertex& v = screen[k];
+            vertices[k].st = static_cast<uint64_t>(v.s) | (static_cast<uint64_t>(v.t) << 32);
+            vertices[k].rgbaq = static_cast<uint64_t>(v.rgba[0]) | (static_cast<uint64_t>(v.rgba[1]) << 8) |
+                                (static_cast<uint64_t>(v.rgba[2]) << 16) | (static_cast<uint64_t>(v.rgba[3]) << 24) |
+                                (static_cast<uint64_t>(v.q) << 32);
+            vertices[k].kick.x = v.x;
+            vertices[k].kick.y = v.y;
+            vertices[k].kick.z = v.z;
+            vertices[k].kick.hasFog = record->xyzf != 0u;
+            vertices[k].kick.fog = v.fog;
+            vertices[k].kick.drawing = v.drawing;
+        }
+        StripVertices(vertices, record->vertices);
+        ++gt4_gs_strip_counts[1];
+        return;
+    }
+
+    PixelRect scissorRect;
+    scissorRect.x0 = static_cast<int32_t>(BitRange(ctx.scissor, 0, 10));
+    scissorRect.x1 = static_cast<int32_t>(BitRange(ctx.scissor, 16, 26));
+    scissorRect.y0 = static_cast<int32_t>(BitRange(ctx.scissor, 32, 42));
+    scissorRect.y1 = static_cast<int32_t>(BitRange(ctx.scissor, 48, 58));
+    if (!scissorWritten_ || scissorRect.x1 < scissorRect.x0 || scissorRect.y1 < scissorRect.y0) {
+        ++gt4_gs_strip_counts[3];
+        return;  // ShouldDraw: nothing is drawn
+    }
+    // NX-2026-12-01-FV: the pixels the record can touch.
+    PixelRect recordRect = scissorRect;
+    {
+        int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        if (gt4::strip3d::bounds(*record, x0, y0, x1, y1)) {
+            const int32_t offsetX = static_cast<int32_t>(BitRange(ctx.xyoffset, 0, 15));
+            const int32_t offsetY = static_cast<int32_t>(BitRange(ctx.xyoffset, 32, 47));
+            const PixelRect raw{((x0 - offsetX) >> 4) - 1, ((y0 - offsetY) >> 4) - 1, ((x1 - offsetX) >> 4) + 1,
+                                ((y1 - offsetY) >> 4) + 1};
+            recordRect = IntersectRects(raw, scissorRect);
+        } else {
+            ++gt4_gs_strip_counts[3];
+        }
+    }
+    if (recordRect.Empty()) {
+        return;  // outside the scissor rectangle
+    }
+    counters_.Add(Counter::Vertices, record->vertices);
+    if (!batch_.Empty()) {
+        if (!batch_.prims.empty()) {
+            FlushBatch(FlushReason::PrimChanged);
+        } else if (const std::optional<FlushReason> reason = DecideFlush()) {
+            FlushBatch(*reason);
+        } else if (batch_.strips.size() >= 96u) {
+            FlushBatch(FlushReason::Capacity);
+        }
+    }
+    // The range of the record's texture coordinates.
+    float s0 = 0.0f, s1 = 0.0f, t0 = 0.0f, t1 = 0.0f;
+    {
+        const uint8_t* coordinates = record->data + static_cast<size_t>(record->vertices) * 16u;
+        for (uint32_t k = 0; k < record->vertices; ++k) {
+            float st[2];
+            std::memcpy(st, coordinates + k * 16u, 8);
+            if (k == 0u) {
+                s0 = s1 = st[0];
+                t0 = t1 = st[1];
+            }
+            s0 = std::min(s0, st[0]);
+            s1 = std::max(s1, st[0]);
+            t0 = std::min(t0, st[1]);
+            t1 = std::max(t1, st[1]);
+        }
+    }
+    if (batch_.Empty()) {
+        TakeSnapshot(contextIndex);
+        batch_.drawRect = recordRect;
+        Vertex corner;
+        corner.r = corner.g = corner.b = corner.a = 0x80u;
+        corner.q = 1.0f;
+        batch_.vertices.assign(4, corner);
+        const int32_t x[4] = {recordRect.x0, recordRect.x1, recordRect.x0, recordRect.x1};
+        const int32_t y[4] = {recordRect.y0, recordRect.y0, recordRect.y1, recordRect.y1};
+        for (size_t i = 0; i < 4; ++i) {
+            batch_.vertices[i].x4 = x[i] * 16;
+            batch_.vertices[i].y4 = y[i] * 16;
+            batch_.vertices[i].s = (i & 1u) ? s1 : s0;
+            batch_.vertices[i].t = (i & 2u) ? t1 : t0;
+        }
+        ++gt4_gs_strip_counts[2];
+    } else {
+        for (size_t i = 0; i < 4 && i < batch_.vertices.size(); ++i) {
+            batch_.vertices[i].s = (i & 1u) ? std::max(batch_.vertices[i].s, s1) : std::min(batch_.vertices[i].s, s0);
+            batch_.vertices[i].t = (i & 2u) ? std::max(batch_.vertices[i].t, t1) : std::min(batch_.vertices[i].t, t0);
+        }
+        batch_.drawRect = UnionRects(batch_.drawRect, recordRect);
+        for (size_t i = 0; i < 4 && i < batch_.vertices.size(); ++i) {
+            batch_.vertices[i].x4 = ((i & 1u) ? batch_.drawRect.x1 : batch_.drawRect.x0) * 16;
+            batch_.vertices[i].y4 = ((i & 2u) ? batch_.drawRect.y1 : batch_.drawRect.y0) * 16;
+        }
+    }
+    batch_.strips.push_back(*record);
+    ++gt4_gs_strip_counts[0];
 }
 
 void FrontEnd::WriteRegister(uint8_t address, uint64_t data) {
@@ -513,6 +650,10 @@ void FrontEnd::WriteRegister(uint8_t address, uint64_t data) {
         case reg::kNop:
             // NX-2026-12-01-FO: a marker of the Switch port's native graphics layer (see RegisterFile::Write
             // in hw_gs_registers.cpp); the hook is null everywhere else.
+            if (gt4_gs_strip_fetch_hook != nullptr && static_cast<uint32_t>(data >> 32) == gt4::strip3d::kSignature) {
+                NativeStrip(static_cast<uint32_t>(data));  // NX-2026-12-01-FT
+                return;
+            }
             if (gt4_gs_native_marker_hook) gt4_gs_native_marker_hook(data);
             return;
         case reg::kAdPacked:
@@ -603,6 +744,9 @@ void FrontEnd::OnTex0Write(uint32_t contextIndex) {
 }
 
 void FrontEnd::Kick(const GifKick& kick) {
+    if (!batch_.strips.empty()) {
+        FlushBatch(FlushReason::PrimChanged);  // NX-2026-12-01-FT: a batch holds strip records or primitives
+    }
     const uint64_t prim = registers_.EffectivePrim();
     const uint32_t typeBits = static_cast<uint32_t>(prim & 7u);
     if (kick.hasFog) {
@@ -1163,6 +1307,27 @@ void FrontEnd::FlushBatch(FlushReason reason) {
         const bool discard = test::Zte(ctx.test) != 0u && test::Ztst(ctx.test) == kZtstNever;
         if (discard) {
             counters_.Add(Counter::BatchesDiscarded);
+        } else if (!batch_.strips.empty()) {
+            // NX-2026-12-01-FT: strip records. The bounds are those of the records; nothing is rounded.
+            VertexTrace trace;
+            trace.xMin = batch_.drawRect.x0;
+            trace.xMax = batch_.drawRect.x1;
+            trace.yMin = batch_.drawRect.y0;
+            trace.yMax = batch_.drawRect.y1;
+            batch_.trace = trace;
+            NoteBatchWritesToClut();
+            batch_.reason = reason;
+            flushCounts_[static_cast<size_t>(reason)]++;
+            counters_.Add(Counter::BatchesEmitted);
+            Batch out = std::move(batch_);
+            batch_ = Batch{};
+            batches_.OnBatch(std::move(out));
+            out.vertices.clear();
+            out.prims.clear();
+            out.strips.clear();
+            batch_.vertices.swap(out.vertices);
+            batch_.prims.swap(out.prims);
+            batch_.strips.swap(out.strips);
         } else {
             bool constantZ = true;
             for (const Vertex& vertex : batch_.vertices) {

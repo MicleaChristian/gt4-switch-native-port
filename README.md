@@ -116,6 +116,8 @@ Build `NX-2026-12-01-GJ`, first-model Switch, handheld, stock clock.
   without the start menu (an empty `launcher` file shows it).
 - **Race speed.** On a fixed race scene replayed from recorded pad input (the bench, used for every speed change since
   2026-12-01): 20.65 FPS before the 3D work, 23.45 FPS in 0.4.0. Race speed was not measured again by hand.
+  Overclocked (CPU 1785 MHz, GPU 921 MHz, memory 1600 MHz): about 45 to 60 FPS in races on all tracks, by hand;
+  this does not count toward 1.0.
 - New switch files: `strip3d.off`, `pieces.off`, `texids.off`, `texlazy.off`, `pglnative.off` and others, each turning
   one of the changes off for testing.
 
@@ -212,7 +214,8 @@ screens. Speeds are 15-second averages from the built-in logs, measured on a fir
 reported by the owner). The number only moves when a measured
 run moves it; a screen that was not measured again keeps its last measured speed.
 
-Overclocked speeds do not count toward 1.0.
+Overclocked speeds do not count toward 1.0. For reference, 0.4.0 at CPU 1785 MHz, GPU 921 MHz and memory 1600 MHz
+runs races at about 45 to 60 FPS on all tracks (owner, by hand).
 
 What already works:
 

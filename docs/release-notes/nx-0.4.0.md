@@ -27,6 +27,8 @@ First-model Switch, handheld, stock clock (CPU 1020 MHz):
 | Race, by hand | 16 to 37 FPS, 26 on average | not measured again | 60 |
 | Race bench (fixed scene, replayed pad input) | - | 20.65 FPS before the 3D work, 23.45 FPS now | 60 |
 
+Overclocked (CPU 1785 MHz, GPU 921 MHz, memory 1600 MHz, first-model Switch): about 45 to 60 FPS in races on all tracks, by hand. Overclocked speeds do not count toward 1.0.
+
 What limits a race now: the graphics thread, still busy with the GS model (about 800 draw batches a frame, because a race frame uses about 440 textures). Next: textures and batches on the native path.
 
 ## You need your own game

@@ -1545,6 +1545,24 @@ unsigned gt4_piece_capacity = 0;
 // a later block has none or another, the texture is a movie or guest image (not counted as hashed).
 unsigned long long gt4_tex_lazy_cause[6] = {0, 0, 0, 0, 0, 0};
 unsigned long long gt4_tex_hash_cause[2] = {0, 0};
+// NX-2026-12-02-GL, measurement for native race textures (docs/switch/NATIVE-3D.md): what a texture that had to
+// be hashed lies in. 0: every block was last written by one numbered upload (of any shape); 1: by several
+// numbered uploads; 2: a block was never written by a numbered upload; 3: a block was written since by an
+// upload without a number or by something else. 4, 5, 6: the texture is 8-bit, 4-bit, another format.
+// 7: numbered uploads noted in State::any_id.
+unsigned long long gt4_tex_why[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+// NX-2026-12-02-GM: textures known by a texture-set image (see image_note).
+// NX-2026-12-02-GN: off by default, 1 with `teximages.on`. Run GM: 19.66 fps against 23.48; the word masks
+// cost about 8 ms a frame (pixelSlot alone 9% of the GS thread) and only 12 textures a frame were known by an
+// image: for most textures TBP0 is not an image's destination, or the image is a 32-bit copy of GS memory.
+int gt4_tex_images = 0;
+// NX-2026-12-02-GN, measurement: every upload and every texture use of two frames, as text, to see offline how
+// the race's textures lie in the texture sets' images. The frames are the scan-outs gt4_tt_first and the next.
+unsigned gt4_tt_first = 0xFFFFFFFFu;  // NX-2026-12-02-GP: no trace unless `textrace.on` (then 2000)
+unsigned gt4_tt_scanouts = 0;
+// Textures known by an image, the image at the address has ended, its format or width is another, there is no
+// image at the address, images noted, images ended by a write.
+unsigned long long gt4_tex_image_stats[6] = {0, 0, 0, 0, 0, 0};
 int gt4_tex_lazy_now = 5;  // the cause the next wait_write is counted under (index of gt4_tex_lazy_cause)
 // NX-2026-12-01-FW: 1 = a Z buffer drawn as 24-bit and as 32-bit is one depth buffer (see draw_batch); 0 with
 // `zmerge.off`. Counters: batches with a 24-bit Z buffer, with a 32-bit one, and changes of format on one buffer.
@@ -2121,6 +2139,25 @@ struct WritebackDk::State {
   std::vector<std::uint64_t> block_id = std::vector<std::uint64_t>(16384u, 0u);
   std::vector<std::uint32_t> block_id_gen = std::vector<std::uint32_t>(16384u, 0u);
   std::vector<std::uint16_t> block_id_base = std::vector<std::uint16_t>(16384u, 0u);
+  // NX-2026-12-02-GL, measurement: per block, the number of the last numbered upload that wrote any part of it
+  // and block_gen when it did. Unlike block_id this also notes uploads that fill part of a block.
+  // NX-2026-12-02-GM: images (numbered uploads that start at their buffer's origin), see image_note.
+  struct SetImage {
+    std::uint64_t id = 0;
+    std::uint32_t dbp = 0, dbw = 0, psm = 0, w = 0, h = 0;
+    bool valid = false;
+    std::vector<std::uint32_t> blocks;  // the blocks it has words in
+  };
+  struct ImageClaim {
+    std::uint32_t image;  // index in set_images
+    std::uint64_t mask;   // the words of the block the image wrote
+  };
+  std::vector<SetImage> set_images;
+  std::vector<std::uint32_t> set_image_free;
+  std::vector<std::vector<ImageClaim>> image_claims = std::vector<std::vector<ImageClaim>>(16384u);
+  std::vector<std::uint32_t> image_at = std::vector<std::uint32_t>(16384u, 0u);  // by destination block: index + 1
+  std::vector<std::uint64_t> any_id = std::vector<std::uint64_t>(16384u, 0u);
+  std::vector<std::uint32_t> any_gen = std::vector<std::uint32_t>(16384u, 0u);
   // NX-2026-12-01-GF: per GS block, the kept image of the upload whose bytes the block waits for (null: the
   // block holds its bytes), and how many blocks wait. The kept images, by content number.
   std::vector<const std::uint8_t *> wait_src = std::vector<const std::uint8_t *>(16384u, nullptr);
@@ -2750,6 +2787,157 @@ void settle_texture(State &s, memory::LocalMemory &local, std::uint64_t tex0) {
 }
 #endif
 
+// NX-2026-12-02-GN: the trace lines (see gt4_tt_first).
+inline bool tt_on() { return gt4_tt_scanouts >= gt4_tt_first && gt4_tt_scanouts < gt4_tt_first + 2u; }
+void tt_tex(const char *how, std::uint64_t tex0) {
+  if (!tt_on()) return;
+  std::fprintf(stderr, "[tt] tex %s tbp=%04x tbw=%u psm=%02x tw=%u th=%u cbp=%04x cpsm=%02x csm=%u csa=%u\n", how,
+               static_cast<unsigned>(hwgs::tex0::Tbp0(tex0)), static_cast<unsigned>(hwgs::tex0::Tbw(tex0)),
+               static_cast<unsigned>(hwgs::tex0::Psm(tex0)), 1u << hwgs::tex0::Tw(tex0), 1u << hwgs::tex0::Th(tex0),
+               static_cast<unsigned>(hwgs::tex0::Cbp(tex0)), static_cast<unsigned>((tex0 >> 51) & 0xFu),
+               static_cast<unsigned>((tex0 >> 55) & 1u), static_cast<unsigned>((tex0 >> 56) & 0x1Fu));
+}
+void tt_up(unsigned dbp, unsigned dbw, unsigned psm, unsigned x, unsigned y, unsigned w, unsigned h, unsigned long long id) {
+  if (!tt_on()) return;
+  std::fprintf(stderr, "[tt] up dbp=%04x dbw=%u psm=%02x x=%u y=%u w=%u h=%u id=%016llx\n", dbp, dbw, psm, x, y, w, h, id);
+}
+
+#if defined(__SWITCH__)
+// NX-2026-12-02-GM, native race textures by image (docs/switch/NATIVE-3D.md). Run GL: the textures still hashed
+// are small 4-bit images of the models' texture sets, several to a GS block, so a note per block (slice T1)
+// cannot name them. Here every numbered upload that starts at its buffer's origin is an image: its number, its
+// place, and for each block it touches the words of that block it wrote (a block is 64 words of 32 bits). A later
+// write ends an image only if it writes one of the image's own words. A texture whose address is an image's
+// destination is then known by the image's number, and its bytes are not read.
+
+// The blocks a transfer rectangle touches, with the words written in each. A large rectangle is taken as whole
+// blocks (more than it wrote, never less).
+void rect_word_masks(uint32_t psm_code, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                     std::vector<std::pair<std::uint32_t, std::uint64_t>> &out) {
+  static uint32_t last[7] = {~0u, 0, 0, 0, 0, 0, 0};
+  static std::vector<std::pair<std::uint32_t, std::uint64_t>> last_out;
+  const uint32_t now[7] = {psm_code, base, bw, x, y, w, h};
+  if (std::memcmp(last, now, sizeof now) == 0) {
+    out = last_out;
+    return;
+  }
+  out.clear();
+  const auto psm = memory::decodePsm(psm_code);
+  if (psm && w != 0u && h != 0u && static_cast<std::uint64_t>(w) * h <= 16384u) {
+    const memory::BufferView view{base, bw, *psm};
+    std::uint32_t current = ~0u;
+    std::size_t at = 0;
+    for (uint32_t j = 0; j < h; ++j) {
+      for (uint32_t i = 0; i < w; ++i) {
+        const memory::PixelSlot slot = memory::pixelSlot(view, x + i, y + j);
+        const std::uint32_t block = (slot.byteOffset >> 8) & 16383u;
+        if (block != current) {
+          current = block;
+          for (at = 0; at < out.size() && out[at].first != block; ++at) {}
+          if (at == out.size()) out.emplace_back(block, 0ull);
+        }
+        out[at].second |= 1ull << ((slot.byteOffset & 255u) >> 2);
+      }
+    }
+  } else {
+    static std::vector<std::uint32_t> blocks;
+    if (buffer_blocks_of_rect(psm_code, base, bw, x, y, w, h, blocks, 16384u))
+      for (const std::uint32_t b : blocks) out.emplace_back(b & 16383u, ~0ull);
+  }
+  std::memcpy(last, now, sizeof now);
+  last_out = out;
+}
+
+void image_drop(State &s, std::uint32_t index) {
+  State::SetImage &image = s.set_images[index];
+  if (!image.valid) return;
+  image.valid = false;
+  for (const std::uint32_t b : image.blocks) {
+    auto &claims = s.image_claims[b];
+    for (std::size_t i = 0; i < claims.size();) {
+      if (claims[i].image == index) {
+        claims[i] = claims.back();
+        claims.pop_back();
+      } else {
+        ++i;
+      }
+    }
+  }
+  if (s.image_at[image.dbp & 16383u] == index + 1u) s.image_at[image.dbp & 16383u] = 0;
+  image.blocks.clear();
+  s.set_image_free.push_back(index);
+  ++gt4_tex_image_stats[5];
+}
+
+// A write of these words: every image that holds one of them ends.
+void images_written(State &s, const std::vector<std::pair<std::uint32_t, std::uint64_t>> &masks) {
+  for (const auto &entry : masks) {
+    auto &claims = s.image_claims[entry.first & 16383u];
+    for (std::size_t i = 0; i < claims.size();) {
+      if (claims[i].mask & entry.second) {
+        image_drop(s, claims[i].image);  // removes the claim: look at the same place again
+      } else {
+        ++i;
+      }
+    }
+  }
+}
+
+// A write of whole blocks (anything that is not an upload with a known rectangle).
+void images_written_blocks(State &s, uint32_t block, uint32_t blocks) {
+  const std::uint32_t n = std::min<uint32_t>(blocks, 16384u);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    auto &claims = s.image_claims[(block + i) & 16383u];
+    while (!claims.empty()) image_drop(s, claims.back().image);
+  }
+}
+
+// The upload announced to the access hook (gt4_gs_write_info), or the block range when there is no rectangle.
+void images_written_by_access(State &s, uint32_t block, uint32_t blocks) {
+  const Gt4GsWriteInfo &w = gt4_gs_write_info;
+  if (!w.valid) {
+    images_written_blocks(s, block, blocks);
+    return;
+  }
+  static std::vector<std::pair<std::uint32_t, std::uint64_t>> masks;
+  rect_word_masks(w.psm, w.base, w.bw, w.x0, w.y0, w.w, w.h, masks);
+  if (masks.empty()) images_written_blocks(s, block, blocks);
+  else images_written(s, masks);
+}
+
+// A numbered upload that has just been written (its words were announced through the hook before).
+void image_note(State &s, std::uint64_t id, uint32_t dbp, uint32_t dbw, uint32_t psm_code, uint32_t w, uint32_t h) {
+  static std::vector<std::pair<std::uint32_t, std::uint64_t>> masks;
+  rect_word_masks(psm_code, dbp, dbw, 0u, 0u, w, h, masks);
+  if (masks.empty()) return;
+  images_written(s, masks);  // an image that the hook's early returns left standing over these words
+  std::uint32_t index;
+  if (!s.set_image_free.empty()) {
+    index = s.set_image_free.back();
+    s.set_image_free.pop_back();
+  } else {
+    if (s.set_images.size() >= 16384u) return;
+    index = static_cast<std::uint32_t>(s.set_images.size());
+    s.set_images.emplace_back();
+  }
+  State::SetImage &image = s.set_images[index];
+  image.id = id;
+  image.dbp = dbp & 16383u;
+  image.dbw = dbw;
+  image.psm = psm_code;
+  image.w = w;
+  image.h = h;
+  image.valid = true;
+  image.blocks.clear();
+  for (const auto &entry : masks) {
+    s.image_claims[entry.first & 16383u].push_back(State::ImageClaim{index, entry.second});
+    image.blocks.push_back(entry.first & 16383u);
+  }
+  s.image_at[image.dbp] = index + 1u;
+  ++gt4_tex_image_stats[4];
+}
+#endif
+
 // NX-2026-11-27-T: drop only textures whose SLM footprint overlaps [block, block+blocks).
 // S wiped the whole 12 MiB cache on every flush: car select re-decoded every texture each batch.
 // NX-2026-11-27-AV: marks stale instead of dropping (see State::TexMeta).
@@ -2763,6 +2951,11 @@ void invalidate_textures_overlapping(State &s, uint32_t block, uint32_t blocks, 
     s.block_gen[(block + i) & 16383u] = stamp;
     s.block_id[(block + i) & 16383u] = 0;  // NX-2026-12-01-GF
   }
+#if defined(__SWITCH__)
+  // NX-2026-12-02-GM: a write that is not an upload announced to the access hook (which names its words itself,
+  // at the hook's top) ends every image in these blocks.
+  if (gt4_tex_images && !gt4_gs_write_info.valid) images_written_blocks(s, block, blocks);
+#endif
 }
 
 bool tex_written_since(const State &s, std::uint64_t tex0, std::uint32_t clock) {
@@ -3093,7 +3286,7 @@ bool WritebackDk::init(const DkHandles &handles, std::string &error) {
   s.colour_active = 0;
   std::fprintf(stderr, "[hw-dk] init: colour×%d and depth surfaces created\n", kColourSlots);
   // NX-2026-11-27-AR: says which build wrote a log (run AQ's log could not be told from AP's).
-  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-01-GJ)\n");
+  std::fprintf(stderr, "[hw-dk] backend built " __DATE__ " " __TIME__ " (NX-2026-12-02-GP)\n");
   for (auto &d : s.depth_slots) d.is_depth = true;
 
   const uint32_t tex_bytes = tex_class_mem(kTexClassCount) + 0x1000u; // last page: the white texel
@@ -3611,6 +3804,7 @@ void WritebackDk::before_memory_access(memory::LocalMemory &local, std::uint32_t
   // content notes of slice T1 for its range, here and not only where the blocks are stamped: the list of
   // accesses already seen (below) lets a second write to the same range return early.
   if (write) {
+    if (gt4_tex_images) images_written_by_access(s, block, blocks);  // NX-2026-12-02-GM, before the early returns below
     std::uint32_t whole_first = 0, whole_count = 0;
     if (gt4_gs_write_info.valid) {
       whole_first = gt4_gs_write_info.exact_first;
@@ -3948,10 +4142,24 @@ void WritebackDk::note_content(unsigned dbp, unsigned dbw, unsigned psm, unsigne
 #if !defined(__SWITCH__)
   (void)dbp, (void)dbw, (void)psm, (void)x, (void)y, (void)w, (void)h, (void)data, (void)bytes;
 #else
+  tt_up(dbp, dbw, psm, x, y, w, h, (data == gt4_gs_piece_data && bytes == gt4_gs_piece_bytes) ? gt4_gs_piece_id : 0ull);  // NX-2026-12-02-GN
   if (!gt4_tex_ids || !state_ || gt4_gs_piece_id == 0ull || data != gt4_gs_piece_data || bytes != gt4_gs_piece_bytes) return;
+  State &s = *state_;
+  {
+    // NX-2026-12-02-GL, measurement: every block the upload wrote, whatever its shape.
+    static std::vector<std::uint32_t> touched;
+    if (!gt4_gs_movie_data && buffer_blocks_of_rect(psm, dbp, dbw, x, y, w, h, touched, 16384u)) {
+      for (const std::uint32_t b : touched) {
+        s.any_id[b & 16383u] = gt4_gs_piece_id;
+        s.any_gen[b & 16383u] = s.block_gen[b & 16383u];
+      }
+      ++gt4_tex_why[7];
+    }
+    // NX-2026-12-02-GM
+    if (gt4_tex_images && !gt4_gs_movie_data && x == 0u && y == 0u) image_note(s, gt4_gs_piece_id, dbp, dbw, psm, w, h);
+  }
   if (psm != hwgs::psm::kCt32 || dbw != 1u || x != 0u || y != 0u || w != 64u || h < 32u || (h & 31u) != 0u) return;
   if (bytes != static_cast<std::size_t>(w) * h * 4u || gt4_gs_movie_data) return;
-  State &s = *state_;
   for (unsigned i = 0; i < h; ++i) {  // 32 blocks a page, 32 rows a page: one block a row
     const std::size_t block = (dbp + i) & 16383u;
     s.block_id[block] = gt4_gs_piece_id;
@@ -4290,6 +4498,7 @@ bool WritebackDk::scanout_impl(std::uint32_t fbp_pages, std::uint32_t fbw, std::
       return false;
     }
     ++stats_.gpu_scanouts;
+  ++gt4_tt_scanouts;  // NX-2026-12-02-GN
     ++stats_.direct_presents;
     // NX-2026-11-28-DR: frame boundary of the trace.
     if (gt4_zt_state == 1) {  // NX-2026-12-01-FX
@@ -4336,6 +4545,7 @@ bool WritebackDk::scanout_impl(std::uint32_t fbp_pages, std::uint32_t fbw, std::
   }
   stats_.readback_bytes += static_cast<std::uint64_t>(rw) * rh * 4u;
   ++stats_.gpu_scanouts;
+  ++gt4_tt_scanouts;  // NX-2026-12-02-GN
   (void)error;
   return true;
 #endif
@@ -5596,6 +5806,7 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
     // NX-2026-12-01-GE: a texture whose blocks were all filled by one upload with a content number, and not
     // written since, is known by that number and its place in the upload (see note_content). The block range is
     // the one tex_source_hash reads.
+    if (!meta_stale) tt_tex(native_hit ? "guest" : "kept", ctx.tex0);  // NX-2026-12-02-GN
     if (meta_stale && gt4_tex_ids) {
       const uint32_t id_tw = 1u << std::min<uint32_t>(hwgs::tex0::Tw(ctx.tex0), 10u);
       const uint32_t id_th = 1u << std::min<uint32_t>(hwgs::tex0::Th(ctx.tex0), 10u);
@@ -5623,12 +5834,64 @@ bool WritebackDk::draw_batch(const hwgs::Batch &batch, memory::LocalMemory &loca
         ameta.clock = s.write_clock;
         meta_stale = false;
         ++gt4_tex_id_stats[2];
+        tt_tex("number", ctx.tex0);
+      }
+    }
+    // NX-2026-12-02-GM: a texture whose address is the destination of an image that no write has touched since
+    // is known by the image's number.
+    if (meta_stale && gt4_tex_images) {
+      const uint32_t at = s.image_at[static_cast<uint32_t>(hwgs::tex0::Tbp0(ctx.tex0)) & 16383u];
+      if (at == 0u) {
+        ++gt4_tex_image_stats[3];
+      } else {
+        const State::SetImage &image = s.set_images[at - 1u];
+        const uint32_t im_psm = static_cast<uint32_t>(hwgs::tex0::Psm(ctx.tex0));
+        const uint32_t im_tw = std::min<uint32_t>(hwgs::tex0::Tw(ctx.tex0), 10u), im_th = std::min<uint32_t>(hwgs::tex0::Th(ctx.tex0), 10u);
+        const uint32_t im_tbw = static_cast<uint32_t>(hwgs::tex0::Tbw(ctx.tex0));
+        if (!image.valid) {
+          ++gt4_tex_image_stats[1];
+        } else if (image.psm != im_psm || (image.dbw != im_tbw && (image.w > 64u || (1u << im_tw) > 64u))) {
+          ++gt4_tex_image_stats[2];
+        } else {
+          std::uint64_t h = image.id ^ ((static_cast<std::uint64_t>(im_psm) << 40) | (static_cast<std::uint64_t>(im_tw) << 32) |
+                                        (static_cast<std::uint64_t>(im_th) << 36) | im_tbw) * 0x9E3779B97F4A7C15ull;
+          h ^= h >> 29;
+          h *= 0xBF58476D1CE4E5B9ull;
+          h = (0x494D474500000000ull ^ h) | 1ull;
+          if (h == ameta.src_hash) ++g_prof.revalid;
+          ameta.src_hash = h;
+          ameta.stale = false;
+          ameta.clock = s.write_clock;
+          meta_stale = false;
+          ++gt4_tex_image_stats[0];
+          tt_tex("image", ctx.tex0);
+        }
       }
     }
     if (meta_stale) {
       ProfScope prof_hash(g_prof.hash);
       ++g_prof.hashes;
       ++gt4_tex_id_stats[3];
+      tt_tex("hash", ctx.tex0);
+      {
+        // NX-2026-12-02-GL, measurement: what this texture's blocks were written by.
+        const uint32_t why_tw = 1u << std::min<uint32_t>(hwgs::tex0::Tw(ctx.tex0), 10u);
+        const uint32_t why_th = 1u << std::min<uint32_t>(hwgs::tex0::Th(ctx.tex0), 10u);
+        const uint32_t why_bw = std::max<uint32_t>(hwgs::tex0::Tbw(ctx.tex0), (why_tw + 63u) / 64u);
+        const uint32_t why_n = tex_footprint_blocks(hwgs::tex0::Psm(ctx.tex0), why_bw, why_th);
+        const uint32_t why_first = static_cast<uint32_t>(hwgs::tex0::Tbp0(ctx.tex0)) & 16383u;
+        const std::uint64_t first_id = s.any_id[why_first];
+        bool never = false, since = false, several = false;
+        for (uint32_t i = 0; i < why_n; ++i) {
+          const std::size_t b = (why_first + i) & 16383u;
+          if (s.any_id[b] == 0ull) never = true;
+          else if (s.any_gen[b] != s.block_gen[b]) since = true;
+          else if (s.any_id[b] != first_id) several = true;
+        }
+        ++gt4_tex_why[never ? 2 : since ? 3 : several ? 1 : 0];
+        const uint32_t why_psm = static_cast<uint32_t>(hwgs::tex0::Psm(ctx.tex0));
+        ++gt4_tex_why[why_psm == 0x13u ? 4 : why_psm == 0x14u ? 5 : 6];
+      }
       gt4_tex_lazy_now = 2;
       settle_texture(s, local, ctx.tex0);  // NX-2026-12-01-GF: the bytes are read
       gt4_tex_lazy_now = 5;

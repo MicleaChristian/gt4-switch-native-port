@@ -28,6 +28,17 @@
 // which GS memory the image would have gone to, its size, and where its bytes are in guest memory
 // (gt4_guest_image_whole). Palettes and images of other formats are uploaded as before.
 //
+// NX-2026-12-02-GK, native 3D path, slice G5c step 1 (docs/switch/NATIVE-3D.md): every other image of a texture
+// set. In a race the sets' images are raw 32-bit strips of GS memory, 64 pixels wide, that hold the models'
+// 8-bit and 4-bit textures and their palettes; about 147 a frame went to the GS as uploads, most of them without
+// a content number (the runtime's queue numbers only large payloads), so the renderer hashed the textures inside
+// them. For such an image the block keeps its four upload registers; the IMAGE tag becomes a marker and the REF
+// tag a CNT tag without data. The command holds where the bytes are in guest memory and a number made from all
+// of them (blob_id). On the GS thread the marker hands the bytes to the transfer the registers armed, straight
+// from guest memory, with that number as the upload's content number: the renderer keys the textures inside by
+// it (slice T1) and keeps the bytes out of GS memory (slice T2). The bytes no longer pass through the GS queue.
+// `setids.off` next to the program leaves these images as plain uploads.
+//
 // `pglnative.off` next to the program turns all of it off (every upload runs the game's code). Log, every 600
 // guest frames: `[pgl-native]` with the counters of the channel and of the guest images.
 //
@@ -41,6 +52,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <unordered_set>
 
 extern "C" {
 extern void (*gt4_gs_native_marker_hook)(std::uint64_t data);  // native/hw_gs/frontend/hw_gs_registers.cpp
@@ -49,6 +62,15 @@ void gt4_guest_image_tile(unsigned dbp, unsigned dbw, unsigned x, unsigned y, un
 void gt4_guest_image_whole(unsigned dbp, unsigned dbw, unsigned psm, unsigned width, unsigned height, unsigned source);
 void gt4_guest_image_stats(unsigned long long out[8]);
 int gt4_pgl_native = 1;  // 0 with `pglnative.off`
+// NX-2026-12-02-GK. NX-2026-12-02-GP: off by default, 1 with `setids.on`. Run GK: no clear gain (23.52 and 24.05
+// fps against 23.45) and the hash costs the EE thread about 1.7 ms a frame.
+int gt4_set_ids = 0;
+extern const unsigned char *gt4_gs_marker_image;  // native/hw_gs/frontend/hw_gs_registers.cpp
+extern unsigned long long gt4_gs_marker_image_qwords;
+extern void (*gt4_gs_marker_image_done)();
+extern unsigned long long gt4_gs_piece_id;        // native/hw_gs/backend_dk/writeback_dk.cpp, GS thread
+extern const unsigned char *gt4_gs_piece_data;
+extern unsigned long long gt4_gs_piece_bytes;
 }
 
 namespace {
@@ -61,8 +83,10 @@ constexpr std::uint32_t kRecords = 1u << 14;       // about 20 frames of the hea
 
 struct Record {
   std::uint32_t number;  // the marker's number, to tell a record that was overwritten before it was read
-  std::uint32_t kind;    // 0: a 16x16 tile at x, y (slice N3); 1: a whole image of w x h pixels (slice N2)
+  std::uint32_t kind;    // 0: a 16x16 tile at x, y (slice N3); 1: a whole image of w x h pixels (slice N2);
+                         // 2: the data of an upload, `x` bytes at `source`, with the content number `id`
   std::uint32_t dbp, dbw, psm, x, y, w, h, source;
+  std::uint64_t id = 0;
 };
 Record g_records[kRecords];
 
@@ -75,6 +99,35 @@ std::atomic<std::uint32_t> g_out_of_order{0};
 std::atomic<std::uint32_t> g_foreign{0};        // NOP writes that are not ours
 std::atomic<std::uint32_t> g_lost{0};           // markers whose record was gone
 std::uint32_t g_expected = 1;                   // GS thread: number of the next marker
+std::atomic<std::uint32_t> g_set_ids{0};        // main thread writes: texture-set images sent as marker and number
+std::atomic<std::uint32_t> g_id_fed{0};         // GS thread writes: such images handed to their transfer
+std::atomic<std::uint32_t> g_id_changed{0};     // GS thread writes: bytes no longer those of the number
+std::atomic<std::uint64_t> g_id_bytes{0};       // main thread writes: bytes numbered
+
+// A number for a run of whole quadwords, from every byte. Never 0.
+std::uint64_t blob_id(const std::uint8_t *p, std::size_t bytes) {
+  std::uint64_t a = 0x9E3779B97F4A7C15ull ^ bytes, b = 0xD6E8FEB86659FD93ull;
+  for (std::size_t i = 0; i + 16u <= bytes; i += 16u) {
+    std::uint64_t lo, hi;
+    std::memcpy(&lo, p + i, 8);
+    std::memcpy(&hi, p + i + 8u, 8);
+    a = (a ^ lo) * 0xFF51AFD7ED558CCDull;
+    a ^= a >> 29;
+    b = (b + hi) * 0x9FB21C651E98DF25ull;
+    b ^= b >> 31;
+  }
+  std::uint64_t h = a ^ (b << 31 | b >> 33);
+  h ^= h >> 33;
+  h *= 0xC4CEB9FE1A85EC53ull;
+  h ^= h >> 33;
+  return h | 1ull;
+}
+
+void image_done() {
+  gt4_gs_piece_id = 0;
+  gt4_gs_piece_data = nullptr;
+  gt4_gs_piece_bytes = 0;
+}
 
 // A block of four quadwords in the texture list: CNT tag (2 quadwords follow), GIF tag for one A+D write,
 // the NOP register write, NEXT tag.
@@ -107,6 +160,28 @@ void marker_seen(std::uint64_t data) {
   const Record record = g_records[number & (kRecords - 1u)];
   if (record.number != number) {
     g_lost.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  if (record.kind == 2u) {
+    // The bytes are read from guest memory now, later than the number was made. A number this thread has not
+    // met is checked against them once; if the game has rewritten the bytes since, they go as a plain upload.
+    static std::unordered_set<std::uint64_t> known;
+    const std::uint8_t *bytes = ps2::g_ram + record.source;
+    std::uint64_t id = record.id;
+    if (known.find(id) == known.end()) {
+      if (blob_id(bytes, record.x) == id) {
+        if (known.size() < 65536u) known.insert(id);
+      } else {
+        id = 0;
+        g_id_changed.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    gt4_gs_piece_id = id;
+    gt4_gs_piece_data = bytes;
+    gt4_gs_piece_bytes = record.x;
+    gt4_gs_marker_image = bytes;
+    gt4_gs_marker_image_qwords = record.x / 16u;
+    g_id_fed.fetch_add(1, std::memory_order_relaxed);
     return;
   }
   if (record.kind == 1u) gt4_guest_image_whole(record.dbp, record.dbw, record.psm, record.w, record.h, record.source);
@@ -219,6 +294,26 @@ void gt4_pgl_texset_uploaded() {
       ps2::st32(block + 0x74u, 0u);
       g_sent.store(number, std::memory_order_relaxed);
       g_set_images.fetch_add(1, std::memory_order_relaxed);
+    } else if (gt4_set_ids && (source & 15u) == 0u && (pixels & 0x70000000u) != 0x70000000u && source != 0u &&
+               static_cast<std::uint64_t>(source) + static_cast<std::uint64_t>(quadwords) * 16u <= ps2::kRamSize &&
+               // the block as the game writes it: four A+D writes (BITBLTBUF, TRXPOS, TRXREG, TRXDIR), an IMAGE tag
+               (ps2::ld64(block + 0x10u) & 0x7FFFull) == 4ull && ps2::ld64(block + 0x18u) == 0xEull &&
+               ps2::ld8(block + 0x28u) == 0x50u && ps2::ld8(block + 0x38u) == 0x51u && ps2::ld8(block + 0x48u) == 0x52u &&
+               ps2::ld8(block + 0x58u) == 0x53u && (ps2::ld64(block + 0x60u) & 0x7FFFull) == quadwords &&
+               ((ps2::ld64(block + 0x60u) >> 58) & 3ull) == 2ull) {
+      const std::uint32_t bytes = quadwords * 16u;
+      const std::uint32_t number = g_sent.load(std::memory_order_relaxed) + 1u;
+      Record record{number, 2u, destination & 0x3FFFu, (destination >> 16) & 0x3Fu, psm, bytes, 0u, w, h, source};
+      record.id = blob_id(ps2::g_ram + source, bytes);
+      g_records[number & (kRecords - 1u)] = record;
+      ps2::st64(block + 0x10u, 0x1000000000008005ull);  // GIF tag: 5 loops, end of packet, packed, 1 register (A+D)
+      ps2::st64(block + 0x60u, (static_cast<std::uint64_t>(kSignature) << 32) | number);  // in place of the IMAGE tag
+      ps2::st64(block + 0x68u, 0x7Full);                // NOP
+      ps2::st32(block + 0x70u, 0x10000000u);            // DMA tag: CNT without data, in place of the REF
+      ps2::st32(block + 0x74u, 0u);
+      g_sent.store(number, std::memory_order_relaxed);
+      g_set_ids.fetch_add(1, std::memory_order_relaxed);
+      g_id_bytes.fetch_add(bytes, std::memory_order_relaxed);
     } else {
       g_set_left.fetch_add(1, std::memory_order_relaxed);
     }
@@ -228,13 +323,20 @@ void gt4_pgl_texset_uploaded() {
 
 namespace gt4::pgl_native {
 
-void start() { gt4_gs_native_marker_hook = marker_seen; }
+void start() {
+  gt4_gs_native_marker_hook = marker_seen;
+  gt4_gs_marker_image_done = image_done;
+}
 
 // Once per guest VBlank, main thread.
 void vblank(std::uint64_t frame) {
   if (frame == 0 || frame % 600u != 0u) return;
   unsigned long long img[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   gt4_guest_image_stats(img);
+  std::fprintf(stderr, "[set-ids] f=%llu on=%d images sent with a number=%u (MiB=%.1f) handed to a transfer=%u bytes changed=%u" "\n",
+               static_cast<unsigned long long>(frame), gt4_set_ids, g_set_ids.load(std::memory_order_relaxed),
+               static_cast<double>(g_id_bytes.load(std::memory_order_relaxed)) / 1048576.0, g_id_fed.load(std::memory_order_relaxed),
+               g_id_changed.load(std::memory_order_relaxed));
   std::fprintf(stderr,
                "[pgl-native] f=%llu on=%d sent=%u declined=%u set_images=%u set_left=%u seen=%u out_of_order=%u foreign=%u lost=%u | "
                "images: tiles=%llu whole=%llu areas=%llu hashes=%llu fills=%llu removed_by_uploads=%llu binds=%llu "

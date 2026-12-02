@@ -64,6 +64,12 @@ bool RegisterFile::ZbufUsesColourLayout(int context) const {
 // null everywhere else.
 extern "C" {
 void (*gt4_gs_native_marker_hook)(std::uint64_t data) = nullptr;
+// NX-2026-12-02-GK: a marker may stand for the data of an image transfer whose registers were written just
+// before it. The marker hook then leaves the data here (whole quadwords); the front end feeds them to the
+// transfer where the image data would have come, and calls `done`.
+const unsigned char *gt4_gs_marker_image = nullptr;
+unsigned long long gt4_gs_marker_image_qwords = 0;
+void (*gt4_gs_marker_image_done)() = nullptr;
 // NX-2026-12-01-FT: strips the renderer transforms itself (hw_strip3d.hpp). A NOP write with the strip signature
 // names a record; this hook returns it (a gt4::strip3d::Record) or null. gt4_gs_strip_gpu = 1 lets the front end
 // hand such records to the renderer as they are; otherwise it transforms them itself. Null and 0 everywhere but

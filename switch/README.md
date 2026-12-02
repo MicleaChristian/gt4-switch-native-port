@@ -30,7 +30,8 @@ switch\tools\build-nro.cmd
 4. **Full runtime NRO (S3):** copy your GT4 ISO onto the PC, then see
    [docs/switch/RUNTIME-LINK.md](../docs/switch/RUNTIME-LINK.md) —
    `prepare-ee-from-iso.sh` then `make require SWITCH_EE_GENERATED=../private/switch-ee/generated`.
-   Also copy `private/switch-ee/core.elf` next to the NRO on the SD card.
+   `core.elf` next to the NRO is optional: when it is missing the program makes it from the disc image's
+   `CORE.GT4` at start (`switch/source/core_elf_nx.cpp`). A copy of `private/switch-ee/core.elf` works too.
 
 Output objects stay under `switch/build/` (messy on purpose). **Player copy always goes to**
 [`export/switch/`](../export/switch/) (soft GS) and [`export/switch-gpu/`](../export/switch-gpu/) (CoreGS)

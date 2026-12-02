@@ -13,6 +13,8 @@
 #include "gt4_nx_build_id.hpp"
 extern int gt4_nx_bench_ended;  // main.cpp: quit the program after a bench replay
 extern "C" int gt4_pgl_native;  // NX-2026-12-01-FO: switch/source/pgl_native_nx.cpp
+extern "C" int gt4_set_ids;     // NX-2026-12-02-GK
+extern "C" unsigned gt4_tt_first;  // NX-2026-12-02-GN, writeback_dk.cpp
 extern "C" {
 // NX-2026-12-01-FT: native 3D path, strips transformed by the GPU (switch/source/strip3d_nx.cpp)
 extern int gt4_strip3d;
@@ -22,6 +24,7 @@ extern int gt4_gs_strip_mix;  // NX-2026-12-01-GD, native/hw_gs/frontend/hw_gs_r
 extern int gt4_tex_ids;       // NX-2026-12-01-GE, native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_tex_lazy;      // NX-2026-12-01-GF
 extern int gt4_pieces;        // NX-2026-12-01-GI, switch/source/strip3d_nx.cpp
+extern int gt4_tex_images;    // NX-2026-12-02-GM, native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_strip3d_flip, gt4_strip3d_nocull;  // native/hw_gs/backend_dk/writeback_dk.cpp
 extern int gt4_z_merge;                           // NX-2026-12-01-FW, writeback_dk.cpp
 extern int gt4_zt_state;                          // NX-2026-12-01-FX, writeback_dk.cpp: depth trace of one frame
@@ -37,6 +40,7 @@ namespace gt4::pgl_shape {      // NX-2026-12-01-GH: switch/source/pgl_shape_nx.
 void vblank(std::uint64_t frame);
 }
 extern "C" int gt4_shape_census;
+extern "C" void gt4_shape_capture(const char *path);  // NX-2026-12-02-GO
 namespace gt4::census {         // NX-2026-12-01-FM: switch/source/census_nx.cpp
 void enable(const char *dir, const char *build_id);
 void vblank(std::uint64_t vblank, std::uint64_t bench_first, bool trigger);
@@ -439,6 +443,9 @@ void switch_host_vblank() {
 
 } // namespace
 
+// NX-2026-12-02-GO: switch/source/core_elf_nx.cpp. Makes core.elf from the disc image's CORE.GT4.
+extern "C" int gt4_make_core_elf(const char *iso_path, const char *elf_path, char *message, std::size_t message_cap);
+
 extern "C" int gt4_switch_runtime_probe(const char *iso_path_utf8, const char *app_dir_utf8, char *message,
                                         std::size_t message_cap) {
   if (!iso_path_utf8 || !*iso_path_utf8) {
@@ -452,8 +459,9 @@ extern "C" int gt4_switch_runtime_probe(const char *iso_path_utf8, const char *a
   const std::string app = app_dir_utf8 && *app_dir_utf8 ? app_dir_utf8 : "sdmc:/switch/gt4recomp";
   const std::string elf = app + "/core.elf";
   if (!file_readable(elf.c_str())) {
-    set_msg(message, message_cap, "Missing core.elf next to the NRO (copy from export/switch).");
-    return 3;
+    // NX-2026-12-02-GO: first start, or the file was removed: it is made from the disc image (a few seconds).
+    // On failure `message` says what went wrong.
+    if (gt4_make_core_elf(iso_path_utf8, elf.c_str(), message, message_cap) != 0 || !file_readable(elf.c_str())) return 3;
   }
   set_msg(message, message_cap,
           "Runtime linked. CoreGS (deko3d GPU). Hold Plus to abort.");
@@ -468,7 +476,10 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
   const std::string app = app_dir_utf8 && *app_dir_utf8 ? app_dir_utf8 : "sdmc:/switch/gt4recomp";
   const std::string memcard = app + "/saves/card.ps2";
   const std::string elf = app + "/core.elf";
-  if (!file_readable(elf.c_str())) return 3;
+  if (!file_readable(elf.c_str())) {  // NX-2026-12-02-GO: made from the disc image when it is not there
+    char made[160] = "";
+    if (gt4_make_core_elf(iso_path_utf8, elf.c_str(), made, sizeof made) != 0 || !file_readable(elf.c_str())) return 3;
+  }
 
 #if defined(__SWITCH__)
   g_last_app_dir = app;
@@ -659,9 +670,13 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     gt4_pgl_native = 0;
     std::fprintf(stderr, "[gt4-switch] pglnative.off found: the native graphics layer is off\n");
   }
+  if (std::filesystem::exists(std::filesystem::path(app) / "setids.on")) gt4_set_ids = 1;  // NX-2026-12-02-GP: off by default
+  if (std::filesystem::exists(std::filesystem::path(app) / "textrace.on")) gt4_tt_first = 2000;  // NX-2026-12-02-GP
   gt4::pgl_native::start();
   // NX-2026-12-01-GH: measurement at the shape draw (pgl_shape_nx.cpp, docs/switch/NATIVE-3D.md, slice G5).
   if (std::filesystem::exists(std::filesystem::path(app) / "shapecensus.off")) gt4_shape_census = 0;
+  if (gt4_shape_census && std::filesystem::exists(std::filesystem::path(app) / "shapecap.on"))
+    gt4_shape_capture((app + "/shapecap.bin").c_str());  // NX-2026-12-02-GO
   // NX-2026-12-01-FT: native 3D path, slice G1 (strip3d_nx.cpp, docs/switch/NATIVE-3D.md).
   {
     const std::filesystem::path dir(app);
@@ -673,6 +688,7 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
     if (std::filesystem::exists(dir / "texids.off")) gt4_tex_ids = 0;
     if (std::filesystem::exists(dir / "texlazy.off")) gt4_tex_lazy = 0;
     if (std::filesystem::exists(dir / "pieces.off")) gt4_pieces = 0;
+    if (std::filesystem::exists(dir / "teximages.on")) gt4_tex_images = 1;  // NX-2026-12-02-GN: off by default
     std::fprintf(stderr, "[gt4-switch] textures: by content number=%d, uploads kept out of GS memory=%d\n", gt4_tex_ids, gt4_tex_lazy);
     if (std::filesystem::exists(dir / "strip3d.flip")) gt4_strip3d_flip = 1;
     if (std::filesystem::exists(dir / "strip3d.nocull")) gt4_strip3d_nocull = 1;

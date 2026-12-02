@@ -451,6 +451,9 @@ void FrontEnd::StripRun(const StripVertex* vertices, size_t count) {
 
 extern "C" {
 extern void (*gt4_gs_native_marker_hook)(std::uint64_t data);  // hw_gs_registers.cpp
+extern const unsigned char *gt4_gs_marker_image;  // NX-2026-12-02-GK, hw_gs_registers.cpp
+extern unsigned long long gt4_gs_marker_image_qwords;
+extern void (*gt4_gs_marker_image_done)();
 extern const void *(*gt4_gs_strip_fetch_hook)(std::uint32_t number);  // NX-2026-12-01-FT, hw_gs_registers.cpp
 extern int (*gt4_gs_strip_data_hook)(std::uint32_t number);  // NX-2026-12-01-GI
 extern int gt4_gs_strip_gpu;
@@ -683,6 +686,18 @@ void FrontEnd::WriteRegister(uint8_t address, uint64_t data) {
                 return;
             }
             if (gt4_gs_native_marker_hook) gt4_gs_native_marker_hook(data);
+            if (gt4_gs_marker_image != nullptr) {
+                // NX-2026-12-02-GK: the marker stands for the image data of the transfer armed just before it.
+                static_assert(sizeof(Qword) == 16);
+                const unsigned char* image = gt4_gs_marker_image;
+                const size_t qwords = static_cast<size_t>(gt4_gs_marker_image_qwords);
+                gt4_gs_marker_image = nullptr;
+                size_t done = 0;
+                while (done < qwords) {
+                    done += transfers_.AcceptImageQwords(image + 16 * done, qwords - done);
+                }
+                if (gt4_gs_marker_image_done) gt4_gs_marker_image_done();
+            }
             return;
         case reg::kAdPacked:
         case reg::kXyzf2:

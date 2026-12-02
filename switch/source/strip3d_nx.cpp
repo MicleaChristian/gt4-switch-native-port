@@ -52,6 +52,9 @@ extern int gt4_tex_lazy;                       // NX-2026-12-01-GF, writeback_dk
 extern unsigned long long gt4_tex_lazy_stats[8];
 extern unsigned long long gt4_tex_lazy_cause[6];  // NX-2026-12-01-GG
 extern unsigned long long gt4_tex_hash_cause[2];
+extern unsigned long long gt4_tex_why[8];  // NX-2026-12-02-GL
+extern int gt4_tex_images;                 // NX-2026-12-02-GM
+extern unsigned long long gt4_tex_image_stats[6];
 }
 
 namespace {
@@ -300,6 +303,17 @@ void gt4_strip3d_report(unsigned long long frame) {
                "a later block differs=%llu\n",
                frame, gt4_tex_lazy_cause[0], gt4_tex_lazy_cause[1], gt4_tex_lazy_cause[2], gt4_tex_lazy_cause[3],
                gt4_tex_lazy_cause[4], gt4_tex_lazy_cause[5], gt4_tex_hash_cause[0], gt4_tex_hash_cause[1]);
+  std::fprintf(stderr,
+               "[tex-image] f=%llu on=%d textures known by an image=%llu | not: image ended=%llu other format or width=%llu "
+               "no image at the address=%llu | images noted=%llu ended by a write=%llu\n",
+               frame, gt4_tex_images, gt4_tex_image_stats[0], gt4_tex_image_stats[1], gt4_tex_image_stats[2],
+               gt4_tex_image_stats[3], gt4_tex_image_stats[4], gt4_tex_image_stats[5]);
+  std::fprintf(stderr,
+               "[tex-why] f=%llu numbered uploads noted=%llu | hashed textures whose blocks were written by: one numbered "
+               "upload=%llu several numbered uploads=%llu a block never numbered=%llu a block written since=%llu | "
+               "8-bit=%llu 4-bit=%llu other=%llu\n",
+               frame, gt4_tex_why[7], gt4_tex_why[0], gt4_tex_why[1], gt4_tex_why[2], gt4_tex_why[3], gt4_tex_why[4],
+               gt4_tex_why[5], gt4_tex_why[6]);
   std::fprintf(stderr,
                "[strip3d] f=%llu check calls=%llu vertices=%llu "
                "xy same=%llu one=%llu more=%llu worst=%u z same=%llu near=%llu more=%llu worst=%u facing=%llu q=%llu colour=%llu fog=%llu xyzf=%llu\n",

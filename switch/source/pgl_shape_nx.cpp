@@ -11,6 +11,13 @@
 // stays the same from frame to frame (so that it can live in a GPU vertex buffer), which unpack formats and VIF
 // commands it uses, and which VU1 program state the draw selects. `shapecensus.off` next to the program turns the
 // hook off. Log, every 600 guest frames: `[shape]` lines.
+//
+// NX-2026-12-02-GO, native shape draw, step 1: with an empty file `shapecap.on` next to the program every piece
+// is written once, when first met, to `shapecap.bin`: its VIF data as it lies in guest memory, with the draw's
+// state. The native vertex decoder is written and checked on the PC from that file (the disc image is not on the
+// PC). File, little endian: "SHPCAP01"; then records: u32 0x43454950 ("PIEC"), u32 guest address, u32
+// quadwords, u32 the state's VU1 entry value (+0x14), u32 flag | bits << 8 | event << 16, the float the command
+// asks of the state, then the quadwords. The file stops growing at 24 MiB.
 #include "ps2/generated.hpp"
 #include "ps2/memory.hpp"
 
@@ -21,6 +28,20 @@
 
 extern "C" {
 int gt4_shape_census = 1;  // 0 with `shapecensus.off`
+}
+
+namespace {
+std::FILE *g_capture = nullptr;  // NX-2026-12-02-GO: shapecap.bin, or null
+std::size_t g_capture_bytes = 0;
+std::uint32_t g_capture_pieces = 0;
+std::uint32_t g_capture_context[3] = {0, 0, 0};  // of the draw being read: VU1 entry value, flag | bits << 8, value
+}  // namespace
+
+// Main thread, at start, when `shapecap.on` exists.
+extern "C" void gt4_shape_capture(const char *path) {
+  g_capture = std::fopen(path, "wb");
+  if (g_capture) std::fwrite("SHPCAP01", 1, 8, g_capture);
+  std::fprintf(stderr, "[shape] shapecap.on found: pieces are written to %s %s\n", path, g_capture ? "" : "(could not be opened)");
 }
 
 namespace {
@@ -117,7 +138,7 @@ bool walk_vif(const std::uint8_t *data, std::uint32_t words) {
   return true;
 }
 
-void note_piece(std::uint32_t address, std::uint32_t quadwords) {
+void note_piece(std::uint32_t address, std::uint32_t quadwords, std::uint32_t event) {
   ++g.pieces;
   g.quadwords += quadwords;
   const std::uint32_t physical = address & 0x0FFFFFFFu;
@@ -162,6 +183,14 @@ void note_piece(std::uint32_t address, std::uint32_t quadwords) {
     ++g.piece_same;
   }
   if (walk && !walk_vif(data, quadwords * 4u)) ++g.vif_unparsed;
+  if (walk && g_capture && g_capture_bytes + bytes + 24u <= (24u << 20)) {
+    const std::uint32_t head[6] = {0x43454950u, physical, quadwords, g_capture_context[0], g_capture_context[1] | (event << 16),
+                                   g_capture_context[2]};
+    std::fwrite(head, 1, sizeof head, g_capture);
+    std::fwrite(data, 1, bytes, g_capture);
+    g_capture_bytes += bytes + sizeof head;
+    ++g_capture_pieces;
+  }
   piece->address = physical;
   piece->quadwords = quadwords;
   piece->hash = hash;
@@ -211,7 +240,10 @@ bool gt4_pgl_shape_hook(ps2::Cpu &c) {
     std::memcpy(&quadwords, block + 0x14u + i * 8u, 2);
     std::memcpy(&event, block + 0x16u + i * 8u, 2);
     if (event) ++g.events;
-    note_piece(address, quadwords);
+    g_capture_context[0] = state_count;
+    g_capture_context[1] = static_cast<std::uint32_t>(flag) | (static_cast<std::uint32_t>(bits) << 8);
+    g_capture_context[2] = block_value;
+    note_piece(address, quadwords, event);
   }
   return false;
 }
@@ -222,6 +254,11 @@ namespace gt4::pgl_shape {
 void vblank(std::uint64_t frame) {
   g_frame = static_cast<std::uint32_t>(frame) + 1u;
   if (!gt4_shape_census || frame == 0 || frame % 600u != 0u) return;
+  if (g_capture) {
+    std::fflush(g_capture);
+    std::fprintf(stderr, "[shape] f=%llu shapecap.bin: pieces=%u bytes=%llu\n", static_cast<unsigned long long>(frame),
+                 g_capture_pieces, static_cast<unsigned long long>(g_capture_bytes));
+  }
   const Counters d = [] {
     Counters out;
     const std::uint64_t *now = reinterpret_cast<const std::uint64_t *>(&g);

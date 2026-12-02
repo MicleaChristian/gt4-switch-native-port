@@ -96,6 +96,12 @@ Counts are updated by hand with each release.
 Release 0.2.0 was the last fully emulated version. The earlier fork that held it is
 [gt4-NX-staticrecomp](https://github.com/MicleaChristian/gt4-NX-staticrecomp).
 
+### What changed in 0.4.1
+
+A hotfix on 0.4.0. `core.elf` no longer has to be made on a PC: when it is missing next to the program, the program
+makes it from your disc image's `CORE.GT4` at start, in a few seconds. A `core.elf` you already have keeps working.
+Speed and picture are those of 0.4.0. Notes: [docs/release-notes/nx-0.4.1.md](docs/release-notes/nx-0.4.1.md).
+
 ### What changed in 0.4.0
 
 Build `NX-2026-12-01-GJ`, first-model Switch, handheld, stock clock.
@@ -192,7 +198,7 @@ replaced by step 1.
 **1.0 means a locked 60 FPS on every screen, on a first-model Switch at the stock clock (no overclock).**
 
 ![Progress to 1.0](https://img.shields.io/badge/progress%20to%201.0-65%25-d29922?style=for-the-badge)
-![Version](https://img.shields.io/badge/version-0.4.0-1f6feb?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-0.4.1-1f6feb?style=for-the-badge)
 
 ```
 0.2.0  [#################.......................]  43%
@@ -262,12 +268,11 @@ Design notes: [docs/SWITCH-PORT-PLAN.md](docs/SWITCH-PORT-PLAN.md),
 
 Download the latest [release](https://github.com/MicleaChristian/gt4-switch-native-port/releases):
 
-1. Unpack `GT4-Switch-Native-Port-0.4.0.zip` and copy the folder `sd/switch` onto the root of the SD card. You now have
+1. Unpack `GT4-Switch-Native-Port-0.4.1.zip` and copy the folder `sd/switch` onto the root of the SD card. You now have
    `switch/GT4/gt4recomp.nro`.
 2. Copy your `.iso` into `switch/GT4/` (the card must be exFAT if the image is larger than 4 GiB).
-3. On a PC with Python 3, make `core.elf` from your own disc image with the tool in the zip (`tools/make-core-elf.cmd`
-   on Windows, `tools/make-core-elf.sh` on Linux or macOS) and copy it into `switch/GT4/`.
-4. Start it from the homebrew menu.
+3. Start it from the homebrew menu. At the first start the program makes `core.elf` from your disc image (a few
+   seconds). No PC step is needed; the PC tool in the zip (`tools/`) is still there if you prefer it.
 
 Full notes are in `INSTALL.txt` inside the zip.
 

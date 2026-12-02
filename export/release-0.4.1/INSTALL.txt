@@ -1,0 +1,55 @@
+GT4 Switch Native Port 0.4.1 (work in progress, not full speed yet)
+=================================================================
+
+You need:
+  - A Nintendo Switch that runs homebrew (Atmosphere).
+  - Your own Gran Turismo 4 (USA, v2.00, SCUS-97328) disc image as a plain .iso.
+    The game is NOT included.
+
+Steps:
+  1. Copy the folder "sd/switch" from this package onto the root of your SD card.
+     You now have: SD:/switch/GT4/gt4recomp.nro
+  2. Copy your .iso into SD:/switch/GT4/
+     (the SD card must be exFAT if the image is larger than 4 GiB).
+  3. Start "GT4Recomp" from the homebrew menu with full memory access
+     (hold R while starting a game title, or use a forwarder; not the album applet).
+     The game starts directly. An empty file "launcher" in the folder shows the old start menu.
+
+core.elf: new in 0.4.1, the program makes it itself. At the first start it reads CORE.GT4
+from your .iso and writes core.elf next to the program (a few seconds, once). A core.elf
+you already have is used as it is. If it cannot be made, the start screen says why.
+The PC tool of earlier versions is still in the folder "tools" if you prefer it:
+  Windows: drag the .iso onto tools\make-core-elf.cmd
+  Linux / macOS: bash tools/make-core-elf.sh /path/to/game.iso
+
+Updating from 0.4.0 or 0.3.0: replace gt4recomp.nro. Your core.elf still works.
+The file depth_on is no longer needed (depth is on by default) and can be deleted.
+
+The folder SD:/switch/GT4 then holds:
+  gt4recomp.nro      the program (from this package)
+  saves/             memory card, created on first run
+  core.elf           made by the program at the first start
+  <your game>.iso    copied by you in step 2
+
+Optional empty files in the same folder (switches, for testing):
+  prof.off       turn the sampling profiler off
+  depth_off      GPU depth testing off
+  gsthread.off   graphics on the main thread (slower)
+  vuthread.off   VU1 on the main thread (slower)
+  disccache.off  read the disc image without the read-ahead cache
+  moviegpu.off   video pictures through the emulated path (slower)
+  vunative.off   all VU1 programs as translated code (slower)
+  strip3d.off    3D strips transformed on the CPU again, not by the GPU (slower)
+  pieces.off     3D model data sent every frame instead of kept in GPU memory (slower)
+  texids.off     race textures recognised by hashing their bytes again
+  texlazy.off    race texture uploads written to GS memory at once again
+  pglnative.off  the game's drawing library fully translated again (slower menus)
+
+Logs are written to the same folder (stderr_*.log, perf_*.log, sys_*.log, prof_*.log).
+Attach them to bug reports: https://github.com/MicleaChristian/gt4-switch-native-port/issues
+
+Speed in this version (first-model Switch, handheld, stock clock):
+  menus 60 FPS except car select; race about 26 FPS on average (not measured again
+  by hand); fixed race bench scene 23.5 FPS (20.7 before the 3D work of this release).
+
+Support the port: https://ko-fi.com/W1A12BEHQ8

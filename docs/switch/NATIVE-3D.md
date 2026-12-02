@@ -594,3 +594,208 @@ themselves, so that expectation was wrong. GPU waits rose from 2.4 to 3.2 ms a f
 (the bucket of the fence waits alone 10%).
 
 Slice G5a over runs GH to GJ: 21.26 -> 23.45 fps, 47.0 -> 42.7 ms a frame.
+
+## Slice G5c, step 1: texture-set images by number (build NX-2026-12-02-GK)
+
+**Why.** Run GG: 61% of the blocks written on demand were for textures that were hashed, and 70% of those had no
+content number on their first block. `[pgl-native]` of the race: about 147 texture-set images a frame are left as
+plain uploads, while the queue gives a content number to about 29 uploads a frame (large payloads only). So most
+of the models' texture strips reached the renderer without a number.
+
+**What changes.** `gt4_pgl_texset_uploaded` (`switch/source/pgl_native_nx.cpp`) already rewrites the list block of
+an 8-bit or 4-bit image (slice N2). For every other image whose block is as expected it now keeps the four
+upload registers, turns the IMAGE tag into a marker and the REF tag into a CNT tag without data, and stores a
+command: where the bytes are in guest memory, how many, and `blob_id`, a number made from all of them on the EE
+thread. On the GS thread the marker comes right after TRXDIR; `FrontEnd::WriteRegister` hands the bytes to the
+armed transfer (`AcceptImageQwords`) straight from guest memory, with the number as the upload's content number.
+Everything behind that is slices T1 and T2 unchanged. The bytes no longer pass through the GS queue.
+
+**The lag.** The GS thread reads guest memory later than the number was made. A number the GS thread has not met
+is checked against the bytes once; on a mismatch the bytes go as a plain upload without a number (`bytes
+changed`). A number already met is trusted.
+
+**Budget.** Texture hashes 1.2 ms, the blocks written for them, part of the hooks: about 3 ms a frame (estimate).
+Switch file `setids.off`; log `[set-ids]`.
+
+## Found on the way: read-backs stall the GS thread (Confirmed, run GJ; nothing changed)
+
+`[hw-dk] +60f` in the race: 184 to 253 write-backs of a render target to GS memory per 60 frames (3 to 4 a frame),
+96 to 120 waits for the GPU, and `wait` 264 to 305 ms per 60 frames: 4.4 to 5 ms of every frame, the largest single
+item left on the GS thread. The cause histogram: 1,190 write-backs of the target at block 03d80 and 727 of the one
+at 03e80 (both 128x128, 32-bit), all forced by small uploads into their memory (palettes of 8x2 pixels, 4-bit
+images of 8x8). The game reuses that memory for a target and for textures within one frame; the renderer reads
+the whole target back from the GPU to keep the pixels the upload does not cover, which nothing reads afterwards.
+
+The page write-through of build DG avoids such a write-back, and has been off by default since build DM because
+it broke the race HUD. A form limited to small off-screen targets would cover 2,450 of about 2,600 of these
+write-backs. That is renderer work, not a conversion to native code: the owner decides.
+
+**Result of run GK (race bench, stock clock, two replays).** 24.05 and 23.52 fps (GJ 23.45): a mean gain of 0.3,
+inside the noise. scene_diff 2.1% and 2.0% (GJ 1.3%); not explained. The mechanism works: `set_left=0`, about 147
+images a frame handed to their transfer, the bytes had changed 22 times in the whole run. But `uploads noted`
+rose only from 34,471 to 36,181 over the window, and textures hashed fell only from 136 to 98 a frame. Slices T1
+and T2 note an upload only when it fills whole blocks (32-bit, 64 wide, whole pages); most texture-set images
+are small ones that fill part of a block (palettes of 8x2, 4-bit images of 8x8, 32x16), and a number on those is
+not used. The hash costs the EE thread about 1.7 ms a frame (`ee_ms` 24.0 -> 25.8).
+
+Reading. The estimate of 3 ms was wrong: it assumed the unnumbered uploads were whole-block strips. A texture
+whose memory was filled by small uploads needs another identity than a note per block; nothing is designed for
+that. As built, step 1 costs the EE thread more than it gives the GS thread.
+
+## Native race textures, the next form (Proposal, 2026-12-02; owner: "No, native only")
+
+The owner declined the renderer fix for the read-back stall. What follows is the native route to the same
+memory: the race's textures taken from the models' texture sets in guest memory, as slice N2 does for the menus,
+so that the sets' uploads are not sent and GS memory is not involved.
+
+**How the game binds a texture to a piece (Confirmed from the code).** `ModelSet2::begin` installs the callback
+`0x0049CEA0` (`0x0049CC38` stores it at state +0x21C). `0x0049D328` calls it with a piece's event number: bits 0
+to 8 are a texture index, bits 9 to 15 a material index. The texture index selects a 40-byte entry of the table
+at `D_0084AF58`; `0x0049CC48` copies the entry into the state's register shadow: TEX0 at +0x00, TEX1 at +0x08,
+MIPTBP1 and MIPTBP2 at +0x10 and +0x18, CLAMP at +0x20. So a piece's texture is (table, index), and the entry
+already holds the GS addresses the set was bound to. The material index selects an 80-byte entry for `0x0049E228`.
+
+**The form.** A texture set's images are raw copies of GS memory (32-bit strips, palettes, small 4-bit images),
+each with a destination. With every image known by number and place (slice G5c step 1), a texture of a piece is
+a place inside those images: its texels and its palette can be read from guest memory, its GPU texture built
+once and kept by (image number, offset, format, size, palette's image number and offset). Then the images need
+not be written to GS memory at all: no upload, no access hook, no block written on demand, no hash, no palette
+load, and no small write into a render target's memory, which is what forces the read-backs.
+
+**What must be true first (build GL measures it).** That the textures still hashed lie wholly in memory written
+by numbered uploads. Run GK: 98 a frame are hashed; 55 of them have no whole-block note on their first block.
+
+## Build NX-2026-12-02-GL (measurement only)
+
+`State::any_id` and `any_gen` note, per block, the last numbered upload that wrote any part of it. A texture that
+reaches the hash is counted in `[tex-why]`: all blocks from one numbered upload, from several, a block never
+numbered, a block written since; and 8-bit, 4-bit or another format. No behaviour changes.
+
+**Result of run GL (race bench).** 23.48 fps, scene_diff 1.8% (not a speed result). `[tex-why]`, frames 2400 to
+3000: of 58,930 hashed textures (98 a frame) the blocks of 43,521 (74%) were written by several numbered uploads,
+15,000 (25%) had a block written since by something without a number, 411 (0.7%) a block never numbered, and
+none lay in one numbered upload. 95% are 4-bit, 5% 8-bit.
+
+Reading. Nearly all of that memory does come from texture-set images (99%), so the textures can in principle be
+taken from guest memory. But the hashed ones are small 4-bit images that share GS blocks with their neighbours
+(an 8x8 4-bit image is a quarter of a block's columns and half its rows), so an identity per block does not
+name a texture: every neighbour's upload changes the block. An identity has to be kept per image, found by the
+texture's own address (a piece's TEX0 points at an image's destination, its CBP at a palette image's), and
+ended only by a later write that touches the image's own words, not its block. A quarter of the cases have such
+a later writer without a number; who that is has not been measured.
+
+Until the textures and palettes of every piece are named this way, the sets' uploads must still be written to GS
+memory, and the access hooks and the read-backs they force remain. That is the larger part of the gain (run GJ:
+4.4 to 5 ms a frame of GPU waits), and it comes only at the end of this route.
+
+## Native race textures by image, step 1 (build NX-2026-12-02-GM)
+
+Owner on 2026-12-02: "Native textures" (of the two native routes offered).
+
+**What changes** (`native/hw_gs/backend_dk/writeback_dk.cpp`, GS thread).
+- `image_note`: a numbered upload that starts at its buffer's origin becomes an image: number, destination,
+  format, size, and for each GS block it touches a mask of the 64 words of the block that it wrote
+  (`rect_word_masks`: the pixel addresses of the rectangle, or whole blocks for a rectangle above 16,384 pixels).
+- `images_written_by_access` at the top of the access hook, before its early returns: an upload names its words
+  (`gt4_gs_write_info`) and ends every image that holds one of them; a write without a rectangle ends every
+  image in its blocks. `invalidate_textures_overlapping` does the same for writes that do not come through the
+  hook (write-backs of a target, textures drawn over).
+- `draw_batch`, where a texture would be hashed: if its TBP0 is the destination of a live image of the same
+  format (and the same buffer width, unless both are at most 64 pixels wide), its cache key is made from the
+  image's number and the texture's format and size. Its bytes are not read.
+
+**Not exact.** A texture larger than its image (216x24 used as 256x32) holds texels outside the image; they are
+whatever was there at the first build and are not part of the key. The game does not sample them.
+
+**Budget.** By itself about 1 ms a frame (the hashes). The steps after it, in order: the palette by its image
+(no palette load from GS memory), then textures and palettes built from the images' bytes in guest memory, then
+the uploads left out, which is where the hooks and the read-backs go.
+
+Log `[tex-image]`; switch file `teximages.off`. No PC test covers it.
+
+**Result of run GM (race bench, stock clock).** 19.66 fps (GL 23.48): a loss of 3.8 fps. Off by default from build
+GN (`teximages.on` turns it on). Two failures:
+
+- Cost. `memory::pixelSlot` is 9.1% of the GS thread and the registry's other code about as much: about 8 ms a
+  frame, for masks computed pixel by pixel for every upload, twice.
+- Use. Only 12 textures a frame were known by an image. `no image at the address` 61 a frame, `other format or
+  width` 25 a frame. The model "a texture's TBP0 is the destination of an image of its own format" holds for few
+  of the hashed textures.
+
+Lesson. Three builds on this route (GK, GL, GM) each rested on a guess about how the textures lie in the sets'
+images, and each guess was partly wrong. No further build on it before the layout has been read from data.
+
+## Build NX-2026-12-02-GN (measurement only)
+
+Two frames of the race, the scan-outs 2000 and 2001, are written to the log: `[tt] up` for every upload
+(destination, buffer width, format, rectangle, content number or 0) and `[tt] tex` for every texture use (TBP0,
+TBW, format, size, CBP, palette format and offset, and how it was found: kept, guest, number, image, hash). With
+that the layout is read offline, and the next identity can be written and checked on the PC against the same
+lines before it goes to the console.
+
+**Result of run GN (race bench).** 23.72 fps, scene_diff 2.2%: the speed is back at GL's level with the registry
+off. The trace (`tools/emu-debug/tt_report.py`), per frame: 143 uploads and 656 texture uses; 408 found as kept
+(not written since), 181 by number, 58 hashed, 9 guest images.
+
+What the trace shows (Confirmed):
+- The sets' images are 32-bit rectangles that copy whole GS blocks: 8x8, 16x8, 16x16, 32x16, 32x32, 64x32, 64x64
+  and the 64-wide strips up to 64x1536. Per frame 23 palettes of 8x2 and about 12 rectangles in 4-bit format fill
+  part of a block.
+- A hashed texture's TBP0 is the first block of such an image in about half the cases and lies inside a larger
+  one in the rest.
+- `tex_footprint_blocks` counts whole pages (32 blocks or more) for any texture, so the footprint of a small
+  texture always reaches into its neighbours' uploads. That, not shared blocks, is why run GL saw "several
+  numbered uploads" for 74%.
+
+**A tighter rule, simulated on the PC against the same trace** (`tools/emu-debug/tt_rule.py`; nothing built). An
+upload notes each block it fills whole; a texture is known when the blocks its own size reaches carry one note,
+or when TBP0 is the first block of an upload whose blocks all still carry it. Result: 39 of the 58 hashed
+textures a frame become known, 19 do not (TBP0 in a block filled in part: 11; the texture's declared size reaches
+past its upload: 8).
+
+Reading. That rule would save about two thirds of 1 ms a frame. The gain of this route was never the hashes: it
+is leaving the uploads out, which needs every texture and palette of a frame known without GS memory, the 408
+"kept" ones included, and a third of the hard cases is still open. Three console runs (GK, GL, GM) went into
+guesses here; the route is not close to its gain.
+
+## Native shape draw (owner, 2026-12-02: "add native shapes please")
+
+The texture route is left as it stands (GK and GM stay in the code, GM off by default). The work is now the
+shape draw itself: a 3D shape drawn from the game's call, with its vertices, state and textures taken from the
+model's own data, and no VIF unpack, no VU1 program and no GS packet for it.
+
+**What is known (Confirmed from the code and runs GH, GN).**
+- The call: `0x0049D308` -> `0x0049D328(command, state)`. Pieces: address and quadwords of VIF data, an event
+  number. The event's low nine bits select a 40-byte texture entry (TEX0, TEX1, MIPTBP1, MIPTBP2, CLAMP), the
+  next seven a material entry of 80 bytes.
+- The strip programs take their vertices as they lie in VU memory after the unpack: entries `0x1b88` and `0x1c78`
+  are four instructions (VI2 = TOP, VF2 = mem[TOP], VI2 + 1, VI14 = 0) in front of the loops. No program
+  converts the vertices. So the vertex arrays of a piece are the result of its VIF unpack commands alone
+  (V3-16, V2-16, V4-8 and others, with STCYCL, STMOD, STMASK and STROW), and the record of slice G1 holds
+  exactly those values. Reading, not checked: the 16-bit positions become floats through the row offset.
+- A piece's data never changes; 3,802 pieces and 2.5 MiB in a race.
+
+**Steps (Proposal).**
+
+| Step | Change | Check |
+|---|---|---|
+| S1 | A native decoder: the VIF data of a piece into the vertex arrays the strip programs read | on the PC, from `shapecap.bin`, against the VU1 call captures and the runtime's own VIF unpack |
+| S2 | The shape hook makes the records itself for pieces of the strip programs (matrices and limits from the state, as `0x0049E5F8` sends them); the VU thread no longer gets those pieces | console: picture, `[strip3d]` counters |
+| S3 | State and texture of a piece from the texture and material entries, not from GS registers | console |
+| S4 | Textures built from the texture set's bytes in guest memory by the entry; the set's uploads are left out when every user is native | console; the hooks and read-backs go here |
+
+S1 has no gain; S2 frees the VU thread (20 ms a frame) and part of the EE thread; S3 and S4 are where the GS thread
+gains. The lighting programs and the other entries (`0x1b38`, `0x1c28`, `0x1bd8`, `0x1cc8`) stay on the VU
+thread until they are read.
+
+## Build NX-2026-12-02-GO
+
+- **core.elf.** `gt4_make_core_elf` (`switch/source/core_elf_nx.cpp`): finds CORE.GT4 in the image's root
+  directory, unpacks its raw deflate stream with an inflater of its own (no library added), merges the sections
+  into segments and writes the ELF, as the donor's `gt4_core.py` does. Called from the start-up check and from
+  the game's start when core.elf is not there. PC check `tools/emu-debug/core_elf_test.sh`: the result is
+  byte-identical to `private/switch-ee/core.elf` (6,123,004 bytes), and a damaged stream is refused with no
+  file left behind. Not checked on the PC: the directory lookup on a real disc image (the test wraps CORE.GT4
+  in an image of its own making), and a file beyond 4 GiB of the image.
+- **Piece capture.** `shapecap.on` next to the program: the shape hook writes each piece once to `shapecap.bin`
+  (format at the top of `pgl_shape_nx.cpp`). Input for step S1.

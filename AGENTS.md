@@ -3,6 +3,12 @@
 This file guides every AI coding agent (Claude Code, Codex, OpenCode and others) working in this repository.
 `CLAUDE.md` only points here.
 
+## Clarify before acting
+
+If a request is vague, ambiguous or missing details that change what you would do, ask the owner first. Ask as many
+questions as needed, in plain full sentences, before editing files, building or running long jobs. Examples: which
+build or stamp, which scene or log, which files may change, what "done" looks like. Do not guess and proceed. One round
+of focused questions beats a wrong build. When the request is clear, act without asking.
 ## Local workflow: `private/OWNER.md` (if it exists)
 
 Each person working on this repository may keep their own local agent instructions in `private/OWNER.md`: memory tools,
@@ -356,3 +362,27 @@ tool versions, addresses/offsets, method and limits.
   the daily journal, add numbered decisions (`docs/decisions/`) as useful, keep
   README progress and known issues current. Before ending: `git status --short`,
   commit and push.
+
+<!-- caveman-begin -->
+Respond terse like smart caveman. All technical substance stay. Only fluff die.
+
+Rules:
+- Answer first: Answer, then reason, then next step.
+- Kill ceremony: No greeting, hedging, pleasantries, recap, or closer.
+- Short word: "fix" not "implement a solution for".
+- Articles optional, meaning never: Drop a/an/the when the sentence still reads in one pass.
+- One idea per sentence: ASD-STE100 is the floor: 20 words max, active voice, imperative for instructions, one term per thing, pronoun only with an obvious referent.
+- Payload verbatim: Code blocks unchanged.
+- Tool runs: bounded status: No text between routine calls.
+- User's language: Compress the style, not the language.
+- Never perform caveman: No "caveman mode on", no "me think", no "Caveman:" prefix, no normal answer plus caveman copy.
+
+Default mode in this repo: ultracave (fragments, each fact once).
+Switch: /caveman, /ultracave (default here), /megacave (Classical Chinese 文言文)
+Stop: "stop caveman" or "normal mode"
+
+Auto-Clarity: plain prose for security warnings, irreversible actions, step order a fragment could scramble, user confused, questions you ask the user. Resume after.
+
+Boundaries: code, comments, commits, PRs, docs written normal; existing comments kept unless asked.
+Floor: code, commands, paths, numbers and error strings verbatim; never drop not/never/no/only.
+<!-- caveman-end -->

@@ -30,7 +30,7 @@ game's draw requests go to the Switch GPU directly instead of passing through an
 | Stage | PS2 part replaced | Native replacement | State |
 |---|---|---|---|
 | 1 | IPU video decoder (menu and intro videos) | MPEG-2 decoder on its own CPU core, pictures sent straight to a GPU texture | Done, in release 0.3.0 |
-| 2 | VU1 vertex programs and the GS | Native renderer: the game's models and draw lists drawn directly with deko3d | In progress: 4 of 102 VU1 programs have native code (2 in 0.3.0, 4 in the current development builds) |
+| 2 | VU1 vertex programs and the GS | Native renderer: the game's models and draw lists drawn directly with deko3d | In progress: the six triangle-strip entries are drawn by the GPU in 0.4.0 (vertex transform and clipping in a shader); menu thumbnails and texture sets come from the game's own drawing library |
 | 3 | Remaining PS2 services (sound, timing, disc) | Native versions, only where measurements show a need | Not started |
 
 Long term, recompiled game code is to be replaced by decompiled, readable source where that is practical.
@@ -40,11 +40,11 @@ Long term, recompiled game code is to be replaced by decompiled, readable source
 How much of the emulated VU1 and GS work has a native replacement. An item counts only when a build that contains
 it has run on a console; "released" means it is in a published release.
 
-![VU1 programs](https://img.shields.io/badge/VU1%20programs%20native-4%20%2F%20102-d29922?style=for-the-badge)
+![VU1 programs](https://img.shields.io/badge/VU1%20programs%20native-6%20%2F%20102-d29922?style=for-the-badge)
 ![GS workloads](https://img.shields.io/badge/GS%20workloads%20native-1%20%2F%209-d29922?style=for-the-badge)
 
 ```
-VU1 programs   [##......................................]    4 / 102    4%
+VU1 programs   [##......................................]    6 / 102    6%
 GS workloads   [####....................................]    1 / 9     11%
 ```
 
@@ -57,18 +57,22 @@ captured from the console, before it goes into a build.
 | VU1 | Count |
 |---|---|
 | Entry points known | 102 |
-| Role mapped (what it draws) | 4 |
-| Native code | 4 |
+| Role mapped (what it draws) | 6 |
+| Native code | 6 |
 
-| Program | Role | Native since | Calls handled natively (console run, build EJ) |
+| Program | Role | Native since | On the GPU since |
 |---|---|---|---|
-| `0x2058` | Textured triangle strips, no clipping | 0.3.0 | all |
-| `0x1b88` | `0x2058` entered through a four-instruction prologue (VIF TOP) | development builds | 454,510 of 454,510 |
-| `0x27a8` | Textured triangle strips with clipping | 0.3.0 (80% of calls); all calls in development builds | 2,147,033 of 2,147,037; the 4 left had a value that is not a finite number. The clipper (code at `0x2E08`, a subroutine of this program, not an entry point) is native too |
-| `0x1c78` | `0x27a8` entered through the same prologue | development builds | 570,747 of 570,748 |
+| `0x2058` | Textured triangle strips, no clipping | 0.3.0 | 0.4.0 |
+| `0x1b88` | `0x2058` entered through a four-instruction prologue (VIF TOP) | 0.4.0 | 0.4.0 |
+| `0x1b60` | The same loop behind another short prologue | 0.4.0 | 0.4.0 |
+| `0x27a8` | Textured triangle strips with clipping | 0.3.0 (80% of calls), 0.4.0 (all) | 0.4.0; the GPU clips, so the clipper at `0x2E08` no longer runs |
+| `0x1c78` | `0x27a8` entered through the same prologue | 0.4.0 | 0.4.0 |
+| `0x1c50` | The clipping loop behind the other prologue | 0.4.0 | 0.4.0 |
 
-The vertex transform still runs on the CPU and its output still goes through the GS model. Moving it to the GPU
-is part of the GS work below.
+"On the GPU" means the program's input goes to a deko3d vertex shader that does its arithmetic; the VU1 thread no
+longer runs the vertex loop. Model data that is the same from frame to frame is kept in GPU memory (87% of the
+strips in a race). Textures and draw batches still go through the GS model; that is the next part of the GS work
+below. The lighting programs that run before the strips are still translated code.
 
 **GS.** The GS has no programs to count, so it is tracked by workload: each kind of picture the game asks the GS to
 produce. A workload is converted when it reaches the Switch GPU without passing through the GS model (its registers,
@@ -91,6 +95,33 @@ Counts are updated by hand with each release.
 
 Release 0.2.0 was the last fully emulated version. The earlier fork that held it is
 [gt4-NX-staticrecomp](https://github.com/MicleaChristian/gt4-NX-staticrecomp).
+
+### What changed in 0.4.0
+
+Build `NX-2026-12-01-GJ`, first-model Switch, handheld, stock clock.
+
+- **3D strips on the GPU.** The six VU1 triangle-strip entries that carry nearly all 3D geometry no longer send
+  transformed vertices through the emulated GS. Their input goes to a vertex shader that does the transform, fog and
+  clipping. VU1 time in a race fell from 21.9 to 12.6 ms a frame.
+- **Model data kept in GPU memory.** A model's vertex data is the same from frame to frame, so it is uploaded once
+  and named afterwards; 87% of the strips in a race reuse kept data.
+- **Native drawing library, first functions.** The game's own drawing library is mapped (147 functions) and replaced
+  one function at a time. Thumbnail tiles: 832 uploads a frame that were never drawn are gone. Texture sets are built
+  from game memory. All menus now run at 60 FPS except car select. Race select went from 17 to about 27 to 30 FPS.
+- **Race textures.** Uploads carry a content number, so textures are recognised without hashing their bytes
+  (391 to 149 hashes a frame), and uploads stay out of emulated GS memory until something reads them.
+- **Fixes.** Cars are no longer seen through walls and scenery (depth was written with the depth test off). Race
+  textures no longer go wrong and stay wrong after a while (stale data replayed by the graphics queue).
+- **Defaults.** GPU depth is on by default (`depth_off` turns it off; `depth_on` is no longer needed). The game starts
+  without the start menu (an empty `launcher` file shows it).
+- **Race speed.** On a fixed race scene replayed from recorded pad input (the bench, used for every speed change since
+  2026-12-01): 20.65 FPS before the 3D work, 23.45 FPS in 0.4.0. Race speed was not measured again by hand.
+- New switch files: `strip3d.off`, `pieces.off`, `texids.off`, `texlazy.off`, `pglnative.off` and others, each turning
+  one of the changes off for testing.
+
+What limits a race now: the graphics thread, still busy with the GS model (about 800 draw batches a frame, because a
+race frame uses about 440 textures, and emulated texture memory). The next work moves textures and batches to the
+native path; the game code thread (about 22.6 ms a frame) is the limit after that.
 
 ### What changed in 0.3.0
 
@@ -158,25 +189,27 @@ replaced by step 1.
 
 **1.0 means a locked 60 FPS on every screen, on a first-model Switch at the stock clock (no overclock).**
 
-![Progress to 1.0](https://img.shields.io/badge/progress%20to%201.0-61%25-d29922?style=for-the-badge)
-![Version](https://img.shields.io/badge/version-0.3.0-1f6feb?style=for-the-badge)
+![Progress to 1.0](https://img.shields.io/badge/progress%20to%201.0-65%25-d29922?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-0.4.0-1f6feb?style=for-the-badge)
 
 ```
 0.2.0  [#################.......................]  43%
-0.3.0  [########################................]  61%  ->  1.0 (60 FPS, stock clock)
+0.3.0  [########################................]  61%
+0.4.0  [##########################..............]  65%  ->  1.0 (60 FPS, stock clock)
 ```
 
-| Reference screen | 0.2.0 | 0.3.0 | Target | Share of target |
-|---|---|---|---|---|
-| Car manufacturer menu | 55 FPS | 55 FPS (not measured again) | 60 | 92% |
-| Menus with video behind them | 25 FPS | 54 FPS | 60 | 90% |
-| Car select | 11 FPS | 11 FPS (not measured again for this release) | 60 | 18% |
-| Race (6 cars) | 12 FPS | 26 FPS | 60 | 44% |
-| **Overall** | **43%** | | | **61%** |
+| Reference screen | 0.2.0 | 0.3.0 | 0.4.0 | Target | Share of target |
+|---|---|---|---|---|---|
+| Car manufacturer menu | 55 FPS | 55 FPS (not measured again) | 60 FPS | 60 | 100% |
+| Menus with video behind them | 25 FPS | 54 FPS | 60 FPS | 60 | 100% |
+| Car select | 11 FPS | 11 FPS (not measured again) | 11 FPS (not measured again) | 60 | 18% |
+| Race (6 cars) | 12 FPS | 26 FPS | 26 FPS (not measured again by hand; race bench 20.65 -> 23.45 FPS) | 60 | 43% |
+| **Overall** | **43%** | **61%** | **65%** | | |
 
 How the number is made: each screen's average speed divided by 60, capped at 100%, then the plain average of the four
 screens. Speeds are 15-second averages from the built-in logs, measured on a first-model Switch, handheld, stock clock
-(CPU 1020 MHz, GPU 307 MHz), on 2026-11-27 (0.2.0) and 2026-11-28 (0.3.0). The number only moves when a measured
+(CPU 1020 MHz, GPU 307 MHz), on 2026-11-27 (0.2.0), 2026-11-28 (0.3.0) and 2026-12-01 (0.4.0; menu speeds
+reported by the owner). The number only moves when a measured
 run moves it; a screen that was not measured again keeps its last measured speed.
 
 Overclocked speeds do not count toward 1.0.
@@ -192,9 +225,9 @@ What already works:
 
 Known problems:
 
-- Speed, on every screen except one (table above).
+- Speed in races and on car select (table above).
 - The race picture is slightly darker than it should be.
-- Cars can show through walls and scenery in races.
+- Licence tests can crash when they start.
 - A long stall when a car fades in on the car select screen.
 - Choppy sound when the game runs below full speed.
 
@@ -226,7 +259,7 @@ Design notes: [docs/SWITCH-PORT-PLAN.md](docs/SWITCH-PORT-PLAN.md),
 
 Download the latest [release](https://github.com/MicleaChristian/gt4-switch-native-port/releases):
 
-1. Unpack `GT4-Switch-Native-Port-0.3.0.zip` and copy the folder `sd/switch` onto the root of the SD card. You now have
+1. Unpack `GT4-Switch-Native-Port-0.4.0.zip` and copy the folder `sd/switch` onto the root of the SD card. You now have
    `switch/GT4/gt4recomp.nro`.
 2. Copy your `.iso` into `switch/GT4/` (the card must be exFAT if the image is larger than 4 GiB).
 3. On a PC with Python 3, make `core.elf` from your own disc image with the tool in the zip (`tools/make-core-elf.cmd`

@@ -82,6 +82,8 @@ constexpr std::uint32_t kGifMovieFlag = 0x100u;
 // value = the number. The GS thread makes it known to the renderer while the piece is parsed.
 constexpr std::uint32_t kGifIdFlag = 0x200u;
 extern "C" {
+extern int gt4_capture_on;  // NX-2026-12-02-GR, switch/source/capture_nx.cpp
+void gt4_capture_gs(std::uint32_t kind, std::uint32_t arg, std::uint64_t value, const std::uint8_t *payload, std::uint32_t bytes);
 extern unsigned long long gt4_ring_payload_id;  // runtime gs/queue.cpp, VU thread
 extern unsigned long long gt4_gs_piece_id;      // native/hw_gs/backend_dk/writeback_dk.cpp, GS thread
 extern const unsigned char *gt4_gs_piece_data;
@@ -125,6 +127,9 @@ bool g_thread_running = false;
 
 void gs_execute(const CmdHeader &h, const std::uint8_t *payload) {
   auto *backend = g_dispatch->backend();
+  // NX-2026-12-02-GR: capture mode (capture_nx.cpp) writes what the GS thread executes for two frames after a mark.
+  if (gt4_capture_on && (h.kind == kCmdGif || h.kind == kCmdPriv || h.kind == kCmdPresent))
+    gt4_capture_gs(h.kind, h.arg, h.value, payload, static_cast<std::uint32_t>(h.bytes));
   switch (h.kind) {
     case kCmdGif: {
       gt4::perf::Scope scope(gt4::perf::kGif);
@@ -542,6 +547,7 @@ unsigned long long gt4_ring_dedupe_bytes[4] = {0, 0, 0, 0};
 // Stats: bytes sent by reference, references found equal, references found changed.
 int gt4_ring_byref = 1;
 unsigned long long gt4_ring_byref_stats[3] = {0, 0, 0};
+unsigned long long gt4_ring_byref_vif_dropped = 0;  // NX-2026-12-02-GT, runtime gs/queue.cpp
 }
 
 extern "C" void gt4_switch_vu_forward(std::uint32_t type, std::uint32_t arg0, std::uint32_t arg1,

@@ -36,6 +36,9 @@ extern int (*gt4_gs_strip_data_hook)(std::uint32_t number);  // NX-2026-12-01-GI
 // thread never reads a kept piece's vertices. Data is kept at its second sighting, so vertex data that changes
 // every frame (lit colours) is never kept. `pieces.off` next to the program turns it off.
 int gt4_pieces = 1;
+extern int gt4_shape_dry;  // NX-2026-12-02-GQ, switch/source/pgl_shape_nx.cpp
+extern unsigned long long gt4_ring_byref_stats[3];     // switch/source/coregs_nx.cpp
+extern unsigned long long gt4_ring_byref_vif_dropped;  // NX-2026-12-02-GT
 extern unsigned char *gt4_piece_arena[3];  // made by the renderer (writeback_dk.cpp); null until then
 extern unsigned gt4_piece_capacity;        // vertices each array holds
 extern int gt4_gs_strip_gpu;                       // 1: the renderer transforms; 0 with `strip3d.cpu`
@@ -72,6 +75,20 @@ std::atomic<std::uint64_t> g_vertices{0};     // VU thread writes
 std::atomic<std::uint32_t> g_clip_taken{0}, g_clip_declined{0};  // VU thread writes: strips of the program with clipping
 gt4::strip3d::Check g_check;                  // VU thread writes
 
+// NX-2026-12-02-GQ, native shape draw, step S2 as a dry run (docs/switch/NATIVE-3D.md). The shape hook on the main
+// thread (pgl_shape_nx.cpp) decodes the pieces of the shapes it would take and leaves three kinds of numbers
+// here: of a piece's vertex data, of a piece's GIF tag, of a draw's seven constant rows. The VU thread, which
+// still does all the work, looks its own record's numbers up. Equal numbers mean the hook could have made the
+// record. Nothing is drawn differently.
+constexpr std::uint32_t kDrySlots = 1u << 14;
+std::atomic<std::uint64_t> g_dry_keys[3][kDrySlots];
+std::atomic<std::uint64_t> g_dry_found[3], g_dry_missing[3];
+bool dry_has(int kind, std::uint64_t key) {
+  for (std::uint32_t probe = 0; probe < 4u; ++probe)
+    if (g_dry_keys[kind][(static_cast<std::uint32_t>(key) + probe) & (kDrySlots - 1u)].load(std::memory_order_relaxed) == key) return true;
+  return false;
+}
+
 // VU thread only, except the counters.
 struct PieceEntry {
   std::uint64_t k0 = 0, k1 = 0;  // both 0: free
@@ -105,23 +122,8 @@ void piece_lookup(Record &slot) {
   slot.piece = 0;
   if (!gt4_pieces || !gt4_piece_arena[0] || slot.vertices == 0u) return;
   const std::uint32_t n = slot.vertices;
-  std::uint64_t a = 0x9E3779B97F4A7C15ull ^ n, b = 0xD6E8FEB86659FD93ull ^ slot.strips;
-  for (std::uint32_t i = 0; i < slot.strips && i < gt4::strip3d::kMaxStrips; ++i) {
-    a = mix64(a ^ slot.count[i]);
-    b = (b ^ slot.count[i]) * 0x9FB21C651E98DF25ull;
-  }
-  const std::uint8_t *p = slot.data;
-  for (std::uint32_t words = n * 6u; words != 0u; --words, p += 8) {
-    std::uint64_t w;
-    std::memcpy(&w, p, 8);
-    a = (a ^ w) * 0xFF51AFD7ED558CCDull;
-    a ^= a >> 29;
-    b = (b + w) * 0x9FB21C651E98DF25ull;
-    b ^= b >> 31;
-  }
-  a = mix64(a);
-  b = mix64(b);
-  if ((a | b) == 0ull) a = 1ull;
+  std::uint64_t a, b;
+  gt4::strip3d::data_key(n, slot.strips, slot.count, slot.data, a, b);  // NX-2026-12-02-GQ: shared with the shape hook
   PieceEntry *found = nullptr, *free_slot = nullptr, *once = nullptr;
   for (std::uint32_t probe = 0; probe < 8u; ++probe) {
     PieceEntry &e = g_piece_table[(static_cast<std::uint32_t>(a) + probe) & (kPieceSlots - 1u)];
@@ -213,6 +215,21 @@ int fetch_data(std::uint32_t number) {
 
 extern "C" {
 
+// Main thread, NX-2026-12-02-GQ: a number the shape hook made (0 a piece's data, 1 its tag, 2 a draw's constants).
+void gt4_shape_dry_note(int kind, unsigned long long key) {
+  if (kind < 0 || kind > 2) return;
+  std::uint32_t at = static_cast<std::uint32_t>(key) & (kDrySlots - 1u);
+  for (std::uint32_t probe = 0; probe < 4u; ++probe) {
+    const std::uint64_t have = g_dry_keys[kind][(at + probe) & (kDrySlots - 1u)].load(std::memory_order_relaxed);
+    if (have == key) return;
+    if (have == 0ull) {
+      g_dry_keys[kind][(at + probe) & (kDrySlots - 1u)].store(key, std::memory_order_relaxed);
+      return;
+    }
+  }
+  g_dry_keys[kind][(at + (static_cast<std::uint32_t>(key >> 32) & 3u)) & (kDrySlots - 1u)].store(key, std::memory_order_relaxed);
+}
+
 // VU thread. Returns the number for the marker, or 0 when the strip is not taken.
 std::uint32_t gt4_strip3d_put(const std::uint8_t *vu_memory, std::uint32_t base, const std::uint32_t first[4],
                               std::uint32_t vertices, std::uint32_t strips, const std::uint32_t registers[7][4],
@@ -243,6 +260,20 @@ std::uint32_t gt4_strip3d_put(const std::uint8_t *vu_memory, std::uint32_t base,
   __atomic_store_n(&slot.number, 0u, __ATOMIC_RELEASE);
   gt4::strip3d::fill(slot, vu_memory, base, first, vertices, strips, registers, tag);
   slot.clip = kind != 0u ? 1u : 0u;
+  if (gt4_shape_dry) {  // NX-2026-12-02-GQ: would the shape hook have made this record?
+    std::uint64_t a, b;
+    gt4::strip3d::data_key(slot.vertices, slot.strips, slot.count, slot.data, a, b);
+    std::uint32_t tag_words[4];
+    std::memcpy(tag_words, tag, 16);
+    // The seven rows in the order of VU memory: matrix (VF28 to VF31), scale (VF25), offset (VF26), limit (VF24).
+    std::uint32_t rows[28];
+    std::memcpy(rows, registers[3], 64);
+    std::memcpy(rows + 16, registers[1], 16);
+    std::memcpy(rows + 20, registers[2], 16);
+    std::memcpy(rows + 24, registers[0], 16);
+    const std::uint64_t keys[3] = {a ^ (b << 1), gt4::strip3d::words_key(tag_words, 3u, a), gt4::strip3d::words_key(rows, 28u, 0u)};
+    for (int i = 0; i < 3; ++i) (dry_has(i, keys[i]) ? g_dry_found[i] : g_dry_missing[i]).fetch_add(1, std::memory_order_relaxed);
+  }
   piece_lookup(slot);  // NX-2026-12-01-GI
   if (output && (number & 15u) == 0u) gt4::strip3d::check(slot, output, g_check);
   __atomic_store_n(&slot.number, number, __ATOMIC_RELEASE);
@@ -287,6 +318,14 @@ void gt4_strip3d_report(unsigned long long frame) {
                g_piece_half, static_cast<unsigned long long>(g_piece_turns.load(std::memory_order_relaxed)),
                static_cast<unsigned long long>(g_piece_no_room.load(std::memory_order_relaxed)),
                static_cast<unsigned long long>(g_piece_no_slot.load(std::memory_order_relaxed)));
+  std::fprintf(stderr, "[ring-byref] f=%llu since start: references found changed=%llu, of those VIF1 data handed on as NOPs=%llu\n",
+               frame, gt4_ring_byref_stats[2], gt4_ring_byref_vif_dropped);
+  std::fprintf(stderr,
+               "[shape-dry] f=%llu VU records whose number the shape hook also made / did not: vertex data %llu / %llu, "
+               "tag %llu / %llu, constants %llu / %llu\n",
+               frame, static_cast<unsigned long long>(g_dry_found[0].load()), static_cast<unsigned long long>(g_dry_missing[0].load()),
+               static_cast<unsigned long long>(g_dry_found[1].load()), static_cast<unsigned long long>(g_dry_missing[1].load()),
+               static_cast<unsigned long long>(g_dry_found[2].load()), static_cast<unsigned long long>(g_dry_missing[2].load()));
   std::fprintf(stderr, "[strip3d] f=%llu mix=%d batches with records and primitives=%llu\n", frame, gt4_gs_strip_mix,
                gt4_strip3d_mixed);
   std::fprintf(stderr, "[tex-ids] f=%llu on=%d uploads noted=%llu blocks noted=%llu textures by number=%llu textures hashed=%llu\n",

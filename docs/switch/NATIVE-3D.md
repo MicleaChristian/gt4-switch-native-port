@@ -799,3 +799,281 @@ thread until they are read.
   in an image of its own making), and a file beyond 4 GiB of the image.
 - **Piece capture.** `shapecap.on` next to the program: the shape hook writes each piece once to `shapecap.bin`
   (format at the top of `pgl_shape_nx.cpp`). Input for step S1.
+
+## Native shape draw, step S1: what the capture shows (2026-12-02, PC work, nothing built)
+
+`shapecap.bin` from the owner's run of build GP (`tools/emu-debug/runs/go2`, reader `tools/emu-debug/shapecap.py`):
+3,883 pieces, 2.77 MiB, 381 different sequences of VIF codes. Race bench of that run: 22.99 fps with the capture
+on (not a speed result).
+
+**A piece (Confirmed).** All addresses are relative to TOPS:
+- `UNPACK V3-32` of one item at 192: the first three words of the GIF tag of the strip packet.
+- positions at 0: `V3-16`, signed, usually with STMOD 2 and a STROW before it (each value is added to the row and
+  the row is kept: the positions are differences), or `V3-32` for the entry `0x1b38`;
+- at 128: colours `V4-8` unsigned, or normals `V3-8`;
+- at 64: texture coordinates `V2-16`, or `V3-8`;
+- `STMASK 0x3f3f3f3f` and a masked `S-8` at 64: the strip records (word 3 of each row only).
+
+**Correction of the plan above.** The positions are integers after the unpack, and the strip loops read floats.
+"No program converts the vertices" was wrong: it is true of the entries `0x1b88` and `0x1c78` themselves, but
+the piece's tag starts another program first. In `0x0049D328` the start address is the state's value plus 60
+units when the command's flag is set (264 of 276 draws a frame), and VU1 program `0x0080` (599,611 calls in the
+run, the most called) is a dispatcher into the vertex loops that `vu1_native_loops.hpp` describes: `0x1058`,
+`0x0b08`, `0x03d8` (itof of positions, normals, texture coordinates), `0x1508` (colours from integer colours),
+`0x0b48` and `0x0418` (lighting from normals), `0x10a8` (lighting and reflection mapping), and others not yet
+read (`0x2ad8`, `0x2300`, `0x2ca8`, `0x1ec8`, `0x0290`, `0x2c38`, `0x0ea0`). Only then does a strip loop run.
+
+So step S1 is not a VIF unpacker alone. It is the unpack and the chain of vertex loops a piece goes through,
+with the constants the state sent for that draw. That is slice G4 of the first plan, and it is the larger part
+of the native shape draw. 87% of the strip records of a race name a kept piece, so for most pieces the chain's
+result does not depend on the frame (conversions, fixed colours); the rest is lit per frame.
+
+**Next (PC work, no console run needed).** `captures/vu1cap_eq_newyork.bin` holds up to 64 calls of every program
+with registers and memory before and after. From it and the capture of pieces: which loops a piece's chain
+runs, in which order, with which constants, and how many pieces take each chain. The decoder for the commonest
+chain is then written against those captured calls.
+
+## Native shape draw: the kinds of pieces (2026-12-02, PC study from the decompilation and `shapecap.bin`)
+
+Owner asked whether the decompilation can give this, as it did for the menus. It gives the game's side: which
+kind a shape is, what state the game sends for it, and which VU1 start it picks. It does not hold the VU1
+microcode (its notes say the 3D renderer is not named and the VU1 packet code is unmapped). The microcode's
+meaning comes from this project's own translation (`private/switch-vu1-gen-clip`) and the hand-written loops
+(`tools/vu_recomp/src/vu1_native_*.hpp`), checked against captured calls.
+
+**From the game's code (Confirmed, gt4-decomp `func_0049D080.cpp`, `func_0049D1A0.cpp`, `func_0049D328.cpp`).**
+The command's byte at +8 (`kind`; the capture's `flag`) has two fields:
+- bits 0 to 4, the shading type, 0 to 6. `0x0049D080` sends state by type: 2 `0x0049F1F8` and `0x0049F170`, 3
+  `0x0049F4C8` and `0x0049F448`, 5 `0x0049F0F0` (two colour vectors and an alpha), 6 `0x0049CFE8`; `0x0049D1A0`
+  calls `0x0049EA80` for type 1 and `0x0049EB90` for type 4 (the lights). Types 0, 1 and 4 send nothing there.
+- bits 5 to 7, the data variant. The state gets x = 22 and y = `D_00624C88[variant]` = 0, -2, -4, -6, -6, -8,
+  -10, -12 (read from the game image); the tag's ITOP is x + y. The dispatcher at VU1 `0x0080` reads it.
+- The command's byte at +9: bit 6 picks the unpack mask (`0x3f3f3f3f` when set), bit 7 calls `0x0049DA60`.
+
+**From the capture (Confirmed, 3,883 pieces of a race).**
+
+| Type | Variant | Pieces | Data of a piece |
+|---|---|---|---|
+| 0 | 4 | 2,180 (56%) | positions 16-bit, colours 8-bit, texture coordinates 16-bit |
+| 1 | 5 | 822 (21%) | positions 16-bit, normals 8-bit, texture coordinates 16-bit |
+| 2 | 6 | 337 (9%) | positions 16-bit, colours 8-bit, a 3x8-bit vector in place of texture coordinates |
+| 1 | 0 | 319 (8%) | floats: positions, normals, texture coordinates |
+| 0, 2, 5 | 0 | about 100 | floats, with colours |
+| 4 | 5 | 44 | as type 1 variant 5 |
+| 5 | 4, 1 | 72 | 16-bit without texture coordinates; one layout with two sets of positions and colours |
+| 3 | 6 | 4 | as type 2 variant 6 |
+
+Each of these goes to one of the strip entries afterwards (`0x1c78` and `0x1b88` for nearly all; `0x1b38`,
+`0x1c28`, `0x1bd8`, `0x1cc8` for about 500 pieces).
+
+**Reading.** Type 0 variant 4 is geometry with fixed colours and no lighting: more than half of the pieces, and
+its vertex chain is conversion only. It is the first chain to decode. Type 1 is lit from normals (the cars).
+
+**Next (PC).** The dispatcher at `0x0080`: which loops it runs for ITOP 16 (variant 4), from the translated
+program and the captured calls; then the decoder for type 0 variant 4, checked against those calls.
+
+## Native shape draw, step S1 for data variant 4: decoder checked on the PC (2026-12-02)
+
+**The chains (Confirmed, PC replay of `captures/vu1cap_eq_newyork.bin` with `VU1CHAIN=1 VU1HOPS=1`).** A piece's tag
+starts VU1 at the state's entry plus 0x1e0 (`0x1d68` for `0x1b88`, `0x1e58` for `0x1c78`, `0x1e30` for `0x1c50`),
+a stub that jumps by ITOP. Chains seen:
+
+| Chain | Reading |
+|---|---|
+| stub > `0x0080` > `0x00b0` > strip loop | ITOP 16 (variant 4): conversion, then the strip loop. `0x0080` is the most called program of a race (599,611 calls against 655,791 of the two strip loops) |
+| stub > `0x0b08` > `0x0b48` > `0x2058` | conversion with colours to floats, then the colour sum of `0x0b48` |
+| stub > `0x14d8` > `0x1508` > `0x2058` | conversion, then colours scaled (`0x1508`) |
+| stub > `0x03d8` > `0x0418` > `0x2058`, `0x1058` > `0x10a8` > `0x2058` | normals: lighting, lighting with reflection mapping |
+| `0x0250` > `0x0290` > `0x27a8`, `0x12c8` > `0x27a8`, `0x16f8` > `0x2300`, `0x1508` > `0x2300`, `0x0418` > `0x1ec8` | not read yet |
+
+**What `0x0080` does with ITOP 16 (Confirmed).** Positions (rows TOP + 0 ..): x, y, z become floats of the integers
+(itof0). Texture coordinates (rows TOP + 64 ..): x, y become the integers divided by 4096 (itof12); z and w stay
+(w holds the strip records). Colours (rows TOP + 128 ..) stay integers. `0x00b0` writes no row of the piece.
+Check: `shape_decode.py check-program`, 66 captured calls, 4,533 rows compared with the console's memory after
+the call, 0 differ.
+
+**The decoder (`tools/emu-debug/shape_decode.py`, Python, the reference for the C++ to come).** It runs a
+piece's VIF codes by the runtime's rules (`vif.cpp`: sign extension, V2 copied into z and w, V3 with w = 0, STMOD
+1 and 2 with the row, STMASK), which gives the rows relative to TOPS, and then applies the two conversions.
+- It takes all 2,220 pieces of variant 4 in the capture (87,620 vertices).
+- `check-pieces`: of the 66 captured calls, 12 are pieces that the race capture also holds (the two captures
+  are from different sessions). For all 12 the decoded rows are identical to the console's VU memory before the
+  strip loop, in positions, texture coordinates with the strip records, and colours.
+
+So for more than half of the pieces the vertex arrays the strip loops read can be made from the model's bytes
+with no VIF unit and no VU1 program, and they are the bytes a record of slice G1 carries.
+
+**Not done.** The other variants (5 normals, 6, 0 floats) and their lighting loops. And step S2 needs what the
+strip loop gets besides the vertices: the matrix, limits, scale and offset (VF24 to VF26, VF28 to VF31) and the
+packet's tag, which the state sends to VU memory (`0x0049E5F8`) and `0x00b0` loads. Next PC step: where each of
+those comes from in the state.
+
+## Native shape draw: the constants of a draw, and the form of step S2 (2026-12-02, PC study)
+
+**Where the strip loop's constants are (Confirmed, 140 captured calls of `0x2058` and `0x27a8`).** The registers
+the loop needs are rows of VU memory relative to TOP: the matrix VF28 to VF31 at TOP + 193 to 196, the scale VF25
+at 197, the offset VF26 at 198, the limit VF24 at 199. In 124 of 140 calls the matrix is in the piece's own
+buffer; in the rest it is only in the other buffer (TOP alternates between 0 and 435) and the registers still
+hold it from an earlier piece.
+
+**How they get there (Confirmed from the game's code, gt4-decomp `func_0049D328.cpp`, `func_0049E5F8.cpp`).**
+- `0x0049E548(state, 0xc1, value)` sends seven rows to TOPS + 193 when the state's `valid` byte (+3) is 0 or
+  the command's float differs from the state's. The piece that follows starts one unit earlier (`n--`), at a
+  stub that loads the seven registers first. Later pieces rely on the registers.
+- `0x0049E5F8(state, 0xd9)` sends the changed GS registers as a ready GIF packet to TOPS + 217 when the state's
+  dirty mask says so; the piece then starts five units earlier (`0x1b60`, `0x1c50`), at the stub that kicks that
+  packet before the strip.
+- The strip packet's own GIF tag is the piece's first unpack (row 192).
+
+So everything a record of slice G1 holds can be read from what `0x0049D328` appends to the draw list: the
+seven rows, and per piece the VIF data (decoded by step S1) and the tag.
+
+**Step S2 (Proposal).** Let the game's `0x0049D328` run, then rewrite what it appended to the list, as slice N2
+does for texture sets:
+- a shape is taken only whole: every piece of data variant 4, at most 64 vertices, a strip entry the GPU path
+  draws (`0x1b88`, `0x1b60`, `0x1c78`, `0x1c50`), bit 7 of the command's bits clear;
+- per piece the REF tag to the model's VIF data becomes a tag with a VIF DIRECT code and the marker packet the
+  GS front end already knows (`NXS3` and a number); the record is filled on the EE thread from the decoded
+  piece, the seven rows and the tag. The VU thread forwards the marker in order and neither unpacks nor runs a
+  program for the piece;
+- the GIF packet of the changed GS registers goes out as VIF DIRECT at its place in the list;
+- after a taken shape the state's `valid` byte is cleared, so the next shape sends its seven rows again and
+  starts at the loading stub. That keeps the VU registers right for shapes that are not taken (live-in check of
+  build GB: only VF23 to VF26, VF28 to VF31 and VI2 pass from one start to the next).
+
+What it removes for those pieces: the VIF unpack and the VU1 calls (the VU thread, about 20 ms a frame in
+all), and the copy of record data between threads. What it does not change: the GS thread's work per record.
+
+To settle before building: how a hook can run the game's function and continue after it (the unit's call
+depth), the list's tag layout around a piece as the game writes it (to be dumped once), and the C++ form of the
+decoder with a PC check against `shape_decode.py`.
+
+## Native shape draw, step S2 as a dry run (build NX-2026-12-02-GQ)
+
+**The C++ decoder.** `switch/source/shape_decode.hpp`, `gt4::shape::decode_variant4`. PC check
+`tools/emu-debug/shape_decode_test.sh` on the race capture: 2,160 pieces decoded identically to the Python
+reference, 60 refused by both (pieces of variant 4 without texture coordinates; they are not this decoder's).
+
+**The dry run.** Nothing is drawn differently and the list is not changed. Two hooks in `pgl_shape_nx.cpp`:
+`gt4_pgl_shape_hook` at the entry of `0x0049D308` notes the command and where the draw list ends;
+`gt4_pgl_shape_done`, called at guest `0x0049D54C` (the last block of `0x0049D328`, put into `unit_00E7.cpp` by
+`tools/switch_pgl_native_patch.py`), reads what the function appended and decides as step S2 would: shading
+type 0 and data variant 4, bit 7 of the bits clear, state entry `0x1b88` or `0x1c78`, the list of exactly the
+expected form with the command's pieces in order, every MSCAL at one of the four stubs (entry + 60, less 1,
+less 5, less 6), constants known, every piece decoded. For a shape it would take it leaves three kinds of
+numbers (`gt4_shape_dry_note` in `strip3d_nx.cpp`): of each piece's vertex data (the same number the VU thread
+keeps pieces by, now `gt4::strip3d::data_key`), of each piece's tag, of the seven constant rows. The VU thread
+looks up the numbers of every record it makes.
+
+Log `[shape-dry]`, two lines every 600 frames: what the hook would take and why not, and how many VU records
+found their vertex data, tag and constants among the hook's numbers. Switch file `shapedry.off`.
+
+**What the run decides.** Whether the list has the form read from the decompiled code, and whether a record
+filled by the hook would equal the VU thread's. If yes, the next build rewrites the list.
+
+**Result of run GQ (race bench).** 23.36 fps, scene_diff 2.0% (not a speed result). Late in the window:
+
+| A frame | Value |
+|---|---|
+| shapes | 276.1 |
+| shapes the hook would take | 126.7, with 1,245 pieces (67% of the pieces) |
+| not taken: another kind | 117.9 |
+| not taken: another state entry | 30.3 |
+| not taken: a piece not decoded | 1.2 |
+| not taken: list form, start address, no constants | 0, 0, 0 |
+
+VU thread, frames 2400 to 3000: 746,872 records found their vertex data among the hook's numbers, against 747,000
+pieces the hook would take in those frames; the tag was found for the same records but one in the whole run;
+the constants were found for 91% of all records (shapes of other kinds use the same rows).
+
+Reading (Confirmed). The draw list has exactly the form read from the decompiled code, in every shape of the
+run. A record filled by the hook from the model's bytes holds the vertex data and the tag the VU thread makes.
+Not shown by this run: that the constants match for the taken records in particular (the 9% without a match
+are not attributed), so the first build that rewrites the list checks that directly.
+
+## Capture mode (build NX-2026-12-02-GR; owner's idea, 2026-12-02)
+
+Owner: go through about everything in the game once while it is recorded, so that work goes faster. The game's
+code is already translated and needs no decompiling on the way; what speeds the work up is reference data on
+the PC, as the piece decoder showed (written and checked with no console run).
+
+`switch/source/capture_nx.cpp`, on with an empty file `capture.on`. A double tap on the touch screen, or both
+sticks, makes a mark; the status line shows `CAPTURE n SAVED` for three seconds and `FPS .. CAP n` otherwise.
+A mark writes, for the two frames after it: every shape draw (`shapelists.bin`: command block, state, the list
+the game appended, and the texture and material tables once per mark), everything the GS thread executes
+(`gsframes.bin`: GIF pieces with their bytes, privileged writes, presents), and the renderer's texture trace
+(`[tt]` lines). Every model piece goes once to `shapecap.bin`. File formats are at the top of the source file.
+`pull_logs.ps1` fetches the new files. The screens to mark are in [CAPTURE-ROADMAP.md](CAPTURE-ROADMAP.md).
+
+Not in this build: the function census per screen (a build of its own) and VU1 call captures (`vucap.on`).
+The touch trigger and the files have not run on a console yet.
+
+**Run GR, capture mode (owner, car select).** The touch trigger works and mark 1 was recorded; its files parse to
+the end. Then the picture broke for good: every texture garbage, 2 fps. Cause (Confirmed from the log): build GR
+wrote the records with `fwrite` on the GS thread (3.6 MiB of GS data for two frames of car select) and on the
+main thread. The GS thread was held long enough for the draw list to be overtaken; the log has `[vif1] unknown
+command 0x3F3BA46E` and `coregs_glue_ms` of 410 ms a frame from then on. The same would follow from any long
+stall of the GS thread; nothing in the port guards against it. Noted for later, not changed here.
+
+**Build NX-2026-12-02-GS.** The records are copied into memory by the thread that has them (12 MiB for shape
+draws, 40 MiB for GS work) and a thread of its own writes them to the card afterwards. A mark is refused until
+the last one is saved. The status line shows `CAPTURE n ..` while a mark is recorded and written, `CAPTURE n
+SAVED` for three seconds after, `FPS .. CAP n` otherwise. `marks.txt` also says the bytes of each mark and
+OVERFLOW if a buffer was too small.
+
+**Run GS, capture mode (owner, car select): broken the same way. The cause given for run GR was wrong.** With the
+records in memory and written by another thread, the picture broke again after the first mark. What the two
+logs show (Confirmed):
+- The first `[vif1] unknown command` is the same word in both runs, `0xBD1DF10A`, with the marks at different
+  guest frames (1231 and 1325). It is the 105th word of a model piece of the car that had just appeared on the
+  car select screen: shading type 1, data variant 0 (floats), state entry `0x1cc8`, 118 quadwords at
+  `0x013fa0b0`. The piece itself is ordinary; the word is inside its position data, so the VIF unit began to
+  read codes in the middle of that piece.
+- No frame of the window was longer than 49 ms in either run. Nothing stalled: "the GS thread was held too
+  long by the card write" does not hold, and build GS's change did not address the fault.
+- Mark 1's own files are complete in both runs.
+
+Not known: whether the fault needs a mark, needs capture mode (which also writes every new piece to the card
+from the shape hook), or happens on the car select screen in these builds without either. The owner tapped when
+the car had settled, which is also when a new car's pieces are first drawn. To be separated by two short runs
+before anything else is changed.
+
+**Texture swapping on the Nurburgring (owner, screenshots of build GK).** One screenshot shows a square of noise
+over the cars at the start. Build GK had texture-set images by number on by default (`setids`, off since GP),
+whose run logged bytes that had changed under a number. Not known whether builds from GP on show it.
+
+**The showroom fault: cause found, it is not capture mode (owner's third run, build GS without `capture.on`).**
+The picture broke the same way with capture mode off, and came back by itself after a while. First bad word
+again `0xBD1DF10A`. Of 41 kept run logs only GR, GS and this run have the message; they are the only runs in
+which the owner waited in a GT mode showroom while a new car was being loaded.
+
+Cause (Confirmed in the code, and by a PC test of the case; the console count is still to be seen). VIF1 data
+goes to the VU thread through the runtime's queue (`vif.cpp`, `gs::queue::vu().post(kVif1, ...)`). A payload
+that repeats, as a model's pieces do every frame, is sent by reference since build FL: the VU thread reads the
+guest memory itself when it takes the packet, and when the bytes have changed it handed on whatever the memory
+held at that moment (`gs/queue.cpp`, "By reference": "the GS gets the new bytes for that one send, or a mix of
+old and new", accepted on 2026-12-01 with textures in mind). When the showroom swaps the car, the game frees the
+model and loads the next into the same memory while pieces of the old one are still on their way. The VIF unit
+then read half-loaded vertex data as codes; its cycle, mask and mode state went wrong, so every piece after it
+was misread too, until the game's own codes happened to set the state right again: garbage and 2 fps for many
+seconds, then back to normal. The fault is in releases 0.4.0 and 0.4.1 as well (the form is from build FL).
+
+**Build NX-2026-12-02-GT.** In the queue's consumer a by-reference packet of type `kVif1` that is found changed
+is handed on as zeros, which are VIF NOPs: the piece is not unpacked for that one send, the VIF unit's state
+stays as it was, and the program that follows draws what the buffer held before. Other packet types behave as
+before. Counter `gt4_ring_byref_vif_dropped`, in the `[ring-byref] since start` log line. PC test
+`tools/emu-debug/ring_byref_vif_test.cpp`: the game rewrites half of a piece while a reference is on its way; in
+5 of 5 rounds the packet came out as zeros and no later packet was wrong. `ring_byref_race_test` and
+`ring_dedupe_test` still pass. The runtime patch snapshot (`switch/patches/ps2-web-recomp-runtime-nx.patch`)
+is refreshed. Also fixed: a `[shape]` log line printed an unterminated buffer when no program had been seen.
+
+What I got wrong on the way: for run GR I wrote that the card write on the GS thread was the cause and called it
+confirmed from the log. It was not; no frame of that window was long. Build GS changed the capture for nothing
+(the change is still right to keep: the game's threads should not write to the card).
+
+**Result of run GT (owner, GT mode showroom, several UK makers, 4,899 frames).** Fixed, and the cause is
+confirmed on the console: no `[vif1] unknown command` at all (runs GR and GS had 1,966 to 6,388), while the
+counter shows the case did occur: 446 references found changed, every one of them VIF1 data, every one handed
+on as NOPs, rising in steps at each car change (0, 73, 84, 230, 446). The slowest 60-frame window of the run
+was 17.9 fps, where GS fell to 2. The owner reported no garbage. Capture marks were not tested in this run
+(`capture.on` was not on the card).

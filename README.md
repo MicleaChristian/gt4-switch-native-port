@@ -96,6 +96,13 @@ Counts are updated by hand with each release.
 Release 0.2.0 was the last fully emulated version. The earlier fork that held it is
 [gt4-NX-staticrecomp](https://github.com/MicleaChristian/gt4-NX-staticrecomp).
 
+### What changed in 0.4.2
+
+A hotfix on 0.4.1. In a Gran Turismo Mode showroom, while a newly chosen car was being loaded, the whole picture
+could turn to garbage and the game could drop to about 2 FPS for many seconds before it recovered. That is fixed.
+The fault was in 0.4.0 and 0.4.1. Speed and picture are otherwise those of 0.4.0. Notes:
+[docs/release-notes/nx-0.4.2.md](docs/release-notes/nx-0.4.2.md).
+
 ### What changed in 0.4.1
 
 A hotfix on 0.4.0. `core.elf` no longer has to be made on a PC: when it is missing next to the program, the program
@@ -198,7 +205,7 @@ replaced by step 1.
 **1.0 means a locked 60 FPS on every screen, on a first-model Switch at the stock clock (no overclock).**
 
 ![Progress to 1.0](https://img.shields.io/badge/progress%20to%201.0-65%25-d29922?style=for-the-badge)
-![Version](https://img.shields.io/badge/version-0.4.1-1f6feb?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-0.4.2-1f6feb?style=for-the-badge)
 
 ```
 0.2.0  [#################.......................]  43%
@@ -268,7 +275,7 @@ Design notes: [docs/SWITCH-PORT-PLAN.md](docs/SWITCH-PORT-PLAN.md),
 
 Download the latest [release](https://github.com/MicleaChristian/gt4-switch-native-port/releases):
 
-1. Unpack `GT4-Switch-Native-Port-0.4.1.zip` and copy the folder `sd/switch` onto the root of the SD card. You now have
+1. Unpack `GT4-Switch-Native-Port-0.4.2.zip` and copy the folder `sd/switch` onto the root of the SD card. You now have
    `switch/GT4/gt4recomp.nro`.
 2. Copy your `.iso` into `switch/GT4/` (the card must be exFAT if the image is larger than 4 GiB).
 3. Start it from the homebrew menu. At the first start the program makes `core.elf` from your disc image (a few

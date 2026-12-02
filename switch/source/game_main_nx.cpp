@@ -36,11 +36,18 @@ namespace gt4::pgl_native {
 void start();
 void vblank(std::uint64_t frame);
 }
+namespace gt4::capture {        // NX-2026-12-02-GR: switch/source/capture_nx.cpp
+void enable(const char *dir);
+void vblank(std::uint64_t frame, bool both_sticks);
+bool status(char *text, std::size_t cap, double fps);
+int phase();
+}
 namespace gt4::pgl_shape {      // NX-2026-12-01-GH: switch/source/pgl_shape_nx.cpp
 void vblank(std::uint64_t frame);
 }
 extern "C" int gt4_shape_census;
 extern "C" void gt4_shape_capture(const char *path);  // NX-2026-12-02-GO
+extern "C" int gt4_shape_dry;  // NX-2026-12-02-GQ
 namespace gt4::census {         // NX-2026-12-01-FM: switch/source/census_nx.cpp
 void enable(const char *dir, const char *build_id);
 void vblank(std::uint64_t vblank, std::uint64_t bench_first, bool trigger);
@@ -315,6 +322,7 @@ void switch_host_vblank() {
     const bool both = (held & HidNpadButton_StickL) && (held & HidNpadButton_StickR);
     if (gt4_zt_on && both && zt_released && gt4_zt_state == 0) gt4_zt_state = 1;
     zt_released = !both;
+    gt4::capture::vblank(frame, both);  // NX-2026-12-02-GR: marks by double tap or both sticks
   }
   gt4::pgl_native::vblank(frame);  // NX-2026-12-01-FO: the order channel's counters
   gt4::pgl_shape::vblank(frame);   // NX-2026-12-01-GH: what the shape draws carry
@@ -367,15 +375,20 @@ void switch_host_vblank() {
   // second: guest frames per second over the last half second.
   {
     static std::uint64_t fps_tick = 0;
+    static int capture_shown = 0;
     static std::uint64_t fps_frame = 0;
     const std::uint64_t t = armGetSystemTick();
     if (fps_tick == 0) {
       fps_tick = t;
       fps_frame = frame;
-    } else if (armTicksToNs(t - fps_tick) >= 500'000'000ull) {
-      const double secs = static_cast<double>(armTicksToNs(t - fps_tick)) / 1.0e9;
+    } else if (armTicksToNs(t - fps_tick) >= 500'000'000ull || gt4::capture::phase() != capture_shown) {
+      // NX-2026-12-02-GR: in capture mode the line also says the number of the last mark, and a new mark is
+      // confirmed at once ("CAPTURE 12 SAVED" for three seconds).
+      const double secs = std::max(static_cast<double>(armTicksToNs(t - fps_tick)) / 1.0e9, 1.0e-3);
       char text[32];
-      std::snprintf(text, sizeof text, "FPS %.1f", static_cast<double>(frame - fps_frame) / secs);
+      const double fps = static_cast<double>(frame - fps_frame) / secs;
+      capture_shown = gt4::capture::phase();
+      if (!gt4::capture::status(text, sizeof text, fps)) std::snprintf(text, sizeof text, "FPS %.1f", fps);
       gt4::platform::nx::deko3d_present_set_status(text);
       fps_tick = t;
       fps_frame = frame;
@@ -675,6 +688,9 @@ extern "C" int gt4_switch_game_main_frames(const char *iso_path_utf8, const char
   gt4::pgl_native::start();
   // NX-2026-12-01-GH: measurement at the shape draw (pgl_shape_nx.cpp, docs/switch/NATIVE-3D.md, slice G5).
   if (std::filesystem::exists(std::filesystem::path(app) / "shapecensus.off")) gt4_shape_census = 0;
+  if (std::filesystem::exists(std::filesystem::path(app) / "shapedry.off")) gt4_shape_dry = 0;  // NX-2026-12-02-GQ
+  // NX-2026-12-02-GR: capture mode (capture_nx.cpp, docs/switch/CAPTURE-ROADMAP.md).
+  if (std::filesystem::exists(std::filesystem::path(app) / "capture.on")) gt4::capture::enable(app.c_str());
   if (gt4_shape_census && std::filesystem::exists(std::filesystem::path(app) / "shapecap.on"))
     gt4_shape_capture((app + "/shapecap.bin").c_str());  // NX-2026-12-02-GO
   // NX-2026-12-01-FT: native 3D path, slice G1 (strip3d_nx.cpp, docs/switch/NATIVE-3D.md).

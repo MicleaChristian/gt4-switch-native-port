@@ -293,6 +293,48 @@ inline void check(const Record &record, const std::uint8_t *program_output, Chec
     }
 }
 
+// NX-2026-12-02-GQ: a 128-bit number of a record's vertex data (strip lengths, positions, texture coordinates,
+// colours). The VU thread keeps pieces by it (switch/source/strip3d_nx.cpp); the shape hook makes the same
+// number from a piece it decoded itself (switch/source/pgl_shape_nx.cpp). `data` is vertices * 48 bytes.
+inline void data_key(std::uint32_t vertices, std::uint32_t strips, const std::uint16_t *count, const std::uint8_t *data,
+                     std::uint64_t &a, std::uint64_t &b) {
+    const auto mix = [](std::uint64_t h) {
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33;
+        h *= 0xC4CEB9FE1A85EC53ull;
+        return h ^ (h >> 33);
+    };
+    a = 0x9E3779B97F4A7C15ull ^ vertices;
+    b = 0xD6E8FEB86659FD93ull ^ strips;
+    for (std::uint32_t i = 0; i < strips && i < kMaxStrips; ++i) {
+        a = mix(a ^ count[i]);
+        b = (b ^ count[i]) * 0x9FB21C651E98DF25ull;
+    }
+    const std::uint8_t *p = data;
+    for (std::uint32_t words = vertices * 6u; words != 0u; --words, p += 8) {
+        std::uint64_t w;
+        std::memcpy(&w, p, 8);
+        a = (a ^ w) * 0xFF51AFD7ED558CCDull;
+        a ^= a >> 29;
+        b = (b + w) * 0x9FB21C651E98DF25ull;
+        b ^= b >> 31;
+    }
+    a = mix(a);
+    b = mix(b);
+    if ((a | b) == 0ull) a = 1ull;
+}
+
+// A number of a few 32-bit words (a GIF tag, the constants of a draw).
+inline std::uint64_t words_key(const std::uint32_t *words, std::uint32_t n, std::uint64_t seed) {
+    std::uint64_t h = seed ^ 0x9E3779B97F4A7C15ull;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        h = (h ^ words[i]) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 29;
+    }
+    return h | 1ull;
+}
+
 // Fills a record from the program's input. `base` is the program's VI2 at entry, `first` its VF2 (vertex 0);
 // `registers` holds VF24, VF25, VF26, VF28, VF29, VF30, VF31 as the program received them, `tag` is the GIF tag
 // of the program's packet.

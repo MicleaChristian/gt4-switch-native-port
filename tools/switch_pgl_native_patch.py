@@ -16,6 +16,7 @@ A second kind of hook is a plain call at a label, for a point inside a function.
 (at a label they are in the unit's locals):
 
   guest 0x00499788  after the call of 0x00499508            -> gt4_pgl_texset_uploaded    (unit_00E6.cpp)
+  guest 0x0049D54C  the last block of the shape draw        -> gt4_pgl_shape_done         (unit_00E7.cpp)
 
 The generated code is not in the repository, so this script is run on it after generation. It is idempotent.
 
@@ -39,9 +40,9 @@ FILES = {
         {0x00499788: "gt4_pgl_texset_uploaded"},
     ),
     "unit_00E7.cpp": (
-        "bool gt4_pgl_shape_hook(ps2::Cpu &c);\n",
+        "bool gt4_pgl_shape_hook(ps2::Cpu &c);\nvoid gt4_pgl_shape_done();\n",
         {0x0049D308: "gt4_pgl_shape_hook"},
-        {},
+        {0x0049D54C: "gt4_pgl_shape_done"},
     ),
 }
 
